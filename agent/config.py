@@ -47,7 +47,8 @@ class Settings:
     quiet_start: time = time(23, 0)
     quiet_end: time = time(8, 0)
     daily_message_budget: int = 4
-    history_limit: int = 30
+    # Messages the model reads word for word, in characters; older ones are folded into notes.
+    history_chars: int = 30000
     tick_seconds: int = 60
     # Abuse protection. Admins are exempt from all limits.
     user_daily_budget_usd: float = 0.50
@@ -61,7 +62,7 @@ class Settings:
     # USD per million tokens, used to estimate spend (defaults: claude-opus-5-5).
     price_input: float = 4.00
     price_output: float = 20.00
-    price_cache_read: float = 0.40
+    price_cache_read: float = 0.20
     price_cache_write: float = 5.00
 
     @classmethod
@@ -92,7 +93,7 @@ class Settings:
             quiet_start=_parse_time(env("QUIET_START", "23:00")),
             quiet_end=_parse_time(env("QUIET_END", "08:00")),
             daily_message_budget=int(env("DAILY_MESSAGE_BUDGET", "4")),
-            history_limit=int(env("HISTORY_LIMIT", "30")),
+            history_chars=int(env("HISTORY_CHARS", str(cls.history_chars))),
             tick_seconds=int(env("TICK_SECONDS", "60")),
             user_daily_budget_usd=float(env("USER_DAILY_BUDGET_USD", "0.50")),
             global_daily_budget_usd=float(env("GLOBAL_DAILY_BUDGET_USD", "3.00")),
@@ -103,7 +104,7 @@ class Settings:
             file_hours=int(env("FILE_HOURS", str(cls.file_hours))),
             price_input=float(env("PRICE_INPUT_PER_MTOK", "4.00")),
             price_output=float(env("PRICE_OUTPUT_PER_MTOK", "20.00")),
-            price_cache_read=float(env("PRICE_CACHE_READ_PER_MTOK", "0.40")),
+            price_cache_read=float(env("PRICE_CACHE_READ_PER_MTOK", "0.20")),
             price_cache_write=float(env("PRICE_CACHE_WRITE_PER_MTOK", "5.00")),
         )
 
