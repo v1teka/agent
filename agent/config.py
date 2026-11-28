@@ -38,6 +38,7 @@ class Settings:
     allowed_user_ids: set[int] = field(default_factory=set)  # extra users when the bot is private
     model: str = "claude-opus-5-5"
     effort: str = "medium"
+    max_output_tokens: int = 64000  # per answer, thinking included
     db_path: Path = Path("data/agent.db")
     timezone: ZoneInfo = ZoneInfo("Europe/Moscow")
     role: str = "mentor"
@@ -54,6 +55,9 @@ class Settings:
     user_messages_per_minute: int = 5
     user_messages_per_day: int = 60
     max_message_chars: int = 2000
+    max_file_tokens: int = 50000  # one photo or PDF, as the model reads it
+    # Photos and PDFs: how long the model sees the file itself; later only its label stays.
+    file_hours: int = 2
     # USD per million tokens, used to estimate spend (defaults: claude-opus-5-5).
     price_input: float = 4.00
     price_output: float = 20.00
@@ -79,6 +83,7 @@ class Settings:
             allowed_user_ids=allowed,
             model=env("CLAUDE_MODEL", cls.model),
             effort=env("CLAUDE_EFFORT", cls.effort),
+            max_output_tokens=int(env("MAX_OUTPUT_TOKENS", str(cls.max_output_tokens))),
             db_path=Path(env("DB_PATH", str(cls.db_path))),
             timezone=ZoneInfo(env("TIMEZONE", "Europe/Moscow")),
             role=env("ROLE", cls.role),
@@ -94,6 +99,8 @@ class Settings:
             user_messages_per_minute=int(env("USER_MESSAGES_PER_MINUTE", "5")),
             user_messages_per_day=int(env("USER_MESSAGES_PER_DAY", "60")),
             max_message_chars=int(env("MAX_MESSAGE_CHARS", "2000")),
+            max_file_tokens=int(env("MAX_FILE_TOKENS", str(cls.max_file_tokens))),
+            file_hours=int(env("FILE_HOURS", str(cls.file_hours))),
             price_input=float(env("PRICE_INPUT_PER_MTOK", "4.00")),
             price_output=float(env("PRICE_OUTPUT_PER_MTOK", "20.00")),
             price_cache_read=float(env("PRICE_CACHE_READ_PER_MTOK", "0.40")),

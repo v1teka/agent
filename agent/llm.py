@@ -1,5 +1,4 @@
-"""LLM layer. The core talks to `LLM.think()` and never to a vendor SDK directly,
-so a local model or another provider can be plugged in later."""
+"""LLM layer: the core talks to `LLM`, the Claude API sits behind it in `ClaudeLLM`."""
 
 from __future__ import annotations
 
@@ -8,7 +7,7 @@ from dataclasses import dataclass
 from typing import Literal, Protocol
 
 import anthropic
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 log = logging.getLogger(__name__)
 
@@ -97,25 +96,56 @@ SILENT = Turn(
 class LLM(Protocol):
     async def think(self, system: str, messages: list[dict]) -> tuple[Turn, Usage]: ...
 
+    async def upload(self, data: bytes, name: str, media_type: str, ttl_seconds: int) -> str:
+        """Store a file for later requests; returns its id. It disappears on its own after `ttl_seconds`."""
+        ...
+
+    async def count_tokens(self, content: list[dict]) -> int:
+        """Input tokens of one user message with this content. Files go as bytes (base64):
+        the counting endpoint doesn't accept stored files."""
+        ...
+
+    async def delete(self, file_id: str) -> None: ...
+
+
+# The answer must match `Turn`. The schema goes as `output_config.format`, and the answer is parsed
+# here, after the stream ends, so a broken answer still reports the tokens it cost.
+TURN_FORMAT = {"type": "json_schema", "schema": anthropic.transform_schema(Turn.model_json_schema())}
+
+
+def parse_turn(content: list, stop_reason: str | None, usage: Usage) -> Turn:
+    """The `Turn` in the answer's text. After a server-side fallback in the middle of the answer the
+    text comes in parts, the fallback model's continuation after the declined partial, so the parts
+    are tried both joined and on their own."""
+    texts = [b.text for b in content if getattr(b, "type", None) == "text"]
+    for candidate in dict.fromkeys(["".join(texts), *reversed(texts)]):
+        try:
+            return Turn.model_validate_json(candidate)
+        except ValidationError:
+            continue
+    raise ThinkError(f"No structured output (stop_reason={stop_reason})", usage)
+
 
 class ClaudeLLM:
-    def __init__(self, model: str, effort: str = "low"):
+    def __init__(self, model: str, effort: str = "low", max_tokens: int = 64000):
         self.client = anthropic.AsyncAnthropic()
         self.model = model
         self.effort = effort
+        self.max_tokens = max_tokens
 
     async def think(self, system: str, messages: list[dict]) -> tuple[Turn, Usage]:
-        response = await self.client.beta.messages.parse(
+        # Streaming, so that a long answer with a large `max_tokens` doesn't hit the HTTP timeout.
+        async with self.client.beta.messages.stream(
             model=self.model,
-            max_tokens=16000,
+            max_tokens=self.max_tokens,
             system=system,
             messages=messages,
-            output_format=Turn,
-            output_config={"effort": self.effort},
+            output_config={"effort": self.effort, "format": TURN_FORMAT},
             # If a safety classifier declines, retry server-side on a recommended model.
             betas=["server-side-fallback-2026-07-01"],
             fallbacks="default",
-        )
+        ) as stream:
+            response = await stream.get_final_message()
         u = response.usage
         usage = Usage(
             input_tokens=u.input_tokens or 0,
@@ -126,6 +156,17 @@ class ClaudeLLM:
         if response.stop_reason == "refusal":
             log.warning("Model refused: %s", response.stop_details)
             return SILENT, usage
-        if response.parsed_output is None:
-            raise ThinkError(f"No structured output (stop_reason={response.stop_reason})", usage)
-        return response.parsed_output, usage
+        return parse_turn(response.content, response.stop_reason, usage), usage
+
+    async def upload(self, data: bytes, name: str, media_type: str, ttl_seconds: int) -> str:
+        meta = await self.client.files.upload(file=(name, data, media_type), expires_in_seconds=ttl_seconds)
+        return meta.id
+
+    async def count_tokens(self, content: list[dict]) -> int:
+        result = await self.client.beta.messages.count_tokens(
+            model=self.model, messages=[{"role": "user", "content": content}]
+        )
+        return result.input_tokens
+
+    async def delete(self, file_id: str) -> None:
+        await self.client.files.delete(file_id)
