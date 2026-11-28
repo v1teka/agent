@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from . import grants
 from .config import Settings
 from .llm import LLM, ThinkError, Turn, Usage
 from .roles import Role
@@ -21,7 +22,7 @@ from .signals import (
     INITIATIVE_PAUSE, ReplyStats, current, not_done, repeated_task, reply_stats, restated_task,
     same_task, task_signal,
 )
-from .storage import Checkin, Storage, Task, User, utcnow
+from .storage import Checkin, Grant, Storage, Task, User, utcnow
 
 log = logging.getLogger(__name__)
 
@@ -257,15 +258,22 @@ class Core:
         if user.blocked:
             return BLOCKED
         s = self.settings
-        if s.is_admin(user.id):
-            return None
         now = now or utcnow()
         day = local_day_start(now, s.timezone)
-        if self.storage.spend_since(day) >= s.global_daily_budget_usd:
-            self._alert_global_limit(day)
-            return GLOBAL_LIMIT
-        if self.storage.spend_since(day, user.id) >= s.user_daily_budget_usd:
-            return DAY_LIMIT
+        own = self.daily_budget(user.id, now)
+        if own is not None:
+            # A personal limit replaces the default one and sits outside the shared pool. For an
+            # admin it's the ceiling they chose; admins without one have no spending limit.
+            if self.storage.spend_since(day, user.id) >= own:
+                return DAY_LIMIT
+        elif not s.is_admin(user.id):
+            if self.storage.spend_since(day, pooled_only=True) >= s.global_daily_budget_usd:
+                self._alert_global_limit(day)
+                return GLOBAL_LIMIT
+            if self.storage.spend_since(day, user.id) >= s.user_daily_budget_usd:
+                return DAY_LIMIT
+        if s.is_admin(user.id):
+            return None
         if incoming:
             if self.storage.user_messages_since(user.id, now - timedelta(minutes=1)) >= s.user_messages_per_minute:
                 return TOO_FAST
@@ -307,6 +315,23 @@ class Core:
             + usage.cache_write * s.price_cache_write
         ) / 1_000_000
 
+    # personal grants (grants.py) -----------------------------------------------
+
+    def daily_budget(self, user_id: int, now: datetime | None = None) -> float | None:
+        """The person's own daily limit in USD, or None when the default one applies."""
+        return grants.daily_budget(self.storage, user_id, now or utcnow())
+
+    def set_limit(self, user_id: int, usd: float, days: int | None = None, by: int | None = None) -> Grant:
+        """An admin gives the person their own daily limit, for `days` or with no end date."""
+        return self.storage.get_grant(grants.set_limit(self.storage, user_id, usd, utcnow(), days, by))
+
+    def remove_limit(self, user_id: int) -> bool:
+        return grants.remove_limit(self.storage, user_id, utcnow())
+
+    def limits(self) -> list[Grant]:
+        """Personal daily limits in force, everyone's, newest first."""
+        return self.storage.active_grants(utcnow(), kind=grants.BUDGET)
+
     def _register(self, user_id: int, name: str | None, username: str | None) -> User:
         user, is_new = self.storage.ensure_user(user_id, name, self.role.name, username)
         if is_new:
@@ -322,7 +347,7 @@ class Core:
             self._global_alert_day = key
             self.alerts.append(
                 f"Общий дневной лимит ${self.settings.global_daily_budget_usd:.2f} исчерпан: "
-                "до завтра бот отвечает только админам. Кто тратит: /stats"
+                "до завтра бот отвечает только админам и тем, у кого свой лимит. Кто тратит: /stats"
             )
 
     def ensure_routines(self, user: User, now: datetime | None = None) -> None:
@@ -417,7 +442,9 @@ class Core:
 
     def _record(self, user: User, usage: Usage) -> None:
         self.storage.add_usage(
-            user.id, usage.input_tokens, usage.output_tokens, usage.cache_read, usage.cache_write, self.cost(usage)
+            user.id, usage.input_tokens, usage.output_tokens, usage.cache_read, usage.cache_write, self.cost(usage),
+            # Spend under a personal limit doesn't eat the shared one.
+            pooled=self.daily_budget(user.id) is None,
         )
 
     def _apply(self, user: User, turn: Turn) -> int | None:
