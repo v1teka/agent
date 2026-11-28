@@ -4,9 +4,10 @@ decides what to say, what to remember and when to write next. Roles sit on top o
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -82,6 +83,9 @@ Technical rules:
   final version.
 - At most one task per message. "Today" and "tomorrow" are relative to Now in the context.
 - A message that starts with "(В ответ на ...)" is the person replying to that earlier message.
+- A label in square brackets like [фото] or [PDF «план.pdf»] marks a file the person sent. While
+  it's recent you get the file itself next to the label; later only the label stays, so what you
+  said about it then is what you have.
 - Under a message that gives a new task the app shows two buttons, «✅ Готово» and
   «🔄 Поменять», so the person can report it or ask for another one in one tap. A message like
   "✅ Готово: ..." in the history is such a tap. You don't need to explain how to report.
@@ -133,11 +137,61 @@ REPEAT_NOTE = (
 class Reply:
     """What to send to the person. `task_id` is set when the message gives a task, so the
     front-end can show buttons to report it. `reaction` is an emoji to put on the message the
-    person just sent; with an empty `text` it is the whole answer."""
+    person just sent; with an empty `text` it is the whole answer. `notice` is a note from the
+    app itself, e.g. that a file was too big, sent before the text."""
 
     text: str
     task_id: int | None = None
     reaction: str | None = None
+    notice: str = ""
+
+
+@dataclass(frozen=True)
+class IncomingFile:
+    """A photo or a document the person sent, as the messenger gave it."""
+
+    data: bytes
+    media_type: str
+    name: str = ""
+
+
+# What the model reads: images as images, PDFs as documents.
+IMAGE_TYPES = ("image/jpeg", "image/png", "image/gif", "image/webp")
+DOCUMENT_TYPES = ("application/pdf",)
+FILE_FAILED = "Не получилось прочитать файл. Попробуй прислать его ещё раз."
+
+
+def file_kind(media_type: str) -> str | None:
+    if media_type in IMAGE_TYPES:
+        return "image"
+    if media_type in DOCUMENT_TYPES:
+        return "document"
+    return None
+
+
+def file_block(kind: str, file_id: str, name: str = "") -> dict:
+    """A content block that points the model to a stored file."""
+    return _block(kind, {"type": "file", "file_id": file_id}, name)
+
+
+def inline_block(kind: str, media_type: str, data: bytes) -> dict:
+    """The same file sent as bytes: token counting doesn't accept stored files."""
+    return _block(kind, {"type": "base64", "media_type": media_type, "data": base64.standard_b64encode(data).decode()})
+
+
+def _block(kind: str, source: dict, name: str = "") -> dict:
+    if kind == "image":
+        return {"type": "image", "source": source}
+    block = {"type": "document", "source": source}
+    if name:
+        block["title"] = name
+    return block
+
+
+def file_label(kind: str, name: str) -> str:
+    if kind == "image":
+        return f"картинка «{name}»" if name else "фото"
+    return f"PDF «{name}»" if name else "PDF"
 
 
 @dataclass(frozen=True)
@@ -179,24 +233,84 @@ class Core:
 
     async def on_message(
         self, user_id: int, name: str | None, text: str, username: str | None = None,
-        reply_to: str | None = None,
+        reply_to: str | None = None, files: list[IncomingFile] | None = None,
     ) -> Reply | None:
-        """`reply_to` is the text of the message the person replied to in Telegram, if any."""
+        """`reply_to` is the text of the message the person replied to in Telegram, if any.
+        `files` are photos and PDFs that came with the message; `text` is then their caption."""
         user = self._register(user_id, name, username)
         limit = self.settings.max_message_chars
         if len(text) > limit and not self.settings.is_admin(user_id):
             return Reply(f"Слишком длинное сообщение: сократи его до {limit} символов.")
         if refusal := self.refusal(user, incoming=True):
             return Reply(refusal)
-        if reply_to:
-            quoted = reply_to if len(reply_to) <= 300 else reply_to[:300] + "…"
-            text = f"(В ответ на: «{quoted}»)\n{text}"
         async with self._locks[user_id]:
             why = INITIATED_WHY if self._initiated(self.storage.get_user(user_id)) else REPLY_WHY
-            self.storage.add_message(user_id, "user", text)
+            kept, labels, notes = await self._store_files(user, files or [])
+            notice = "\n".join(notes)
+            if files and not kept and not text.strip():
+                return Reply("", notice=notice or FILE_FAILED)
+            if labels:
+                text = f"[{', '.join(labels)}] {text}".strip()
+            if reply_to:
+                quoted = reply_to if len(reply_to) <= 300 else reply_to[:300] + "…"
+                text = f"(В ответ на: «{quoted}»)\n{text}"
+            message_id = self.storage.add_message(user_id, "user", text)
+            expires = utcnow() + timedelta(hours=self.settings.file_hours)
+            for kind, media_type, file_id, file_name in kept:
+                self.storage.add_attachment(user_id, message_id, kind, media_type, file_id, file_name, expires)
             # The person spoke: earlier follow-up plans may be outdated, the model re-plans.
             self.storage.cancel_followups(user_id)
-            return await self._turn(self.storage.get_user(user_id), why=why, proactive=False, can_react=True)
+            reply = await self._turn(self.storage.get_user(user_id), why=why, proactive=False, can_react=True)
+            if notice:
+                reply = replace(reply, notice=notice) if reply else Reply("", notice=notice)
+            return reply
+
+    async def _store_files(
+        self, user: User, files: list[IncomingFile],
+    ) -> tuple[list[tuple[str, str, str, str]], list[str], list[str]]:
+        """Upload what the model can read. Returns the kept files (kind, media type, file id, name),
+        a label for each file for the message text, and notes for the person about files that
+        didn't make it. A file over the token limit is turned down, except from admins."""
+        kept, labels, notes = [], [], []
+        # The file outlives the time the model sees it, so a request never points to a deleted one.
+        ttl = (self.settings.file_hours + 1) * 3600
+        for f in files:
+            kind = file_kind(f.media_type)
+            named = f" «{f.name}»" if f.name else ""
+            if kind is None:
+                labels.append(f"файл{named}: такой формат не читается")
+                notes.append(f"Файл{named} я не прочитаю: читаю фото, картинки JPG, PNG, GIF, WebP и PDF.")
+                continue
+            label = file_label(kind, f.name)
+            what = "фото" if kind == "image" and not f.name else f"файл{named}"
+            if not self.settings.is_admin(user.id):
+                cap = self.settings.max_file_tokens
+                try:
+                    tokens = await self.llm.count_tokens([inline_block(kind, f.media_type, f.data)])
+                except Exception:
+                    log.exception("User %s: could not count tokens of a %s", user.id, f.media_type)
+                    labels.append(f"{label}: не удалось проверить")
+                    notes.append(f"Не получилось проверить {what}. Попробуй прислать ещё раз.")
+                    continue
+                if tokens > cap:
+                    labels.append(f"{label}: слишком большой файл, не прочитан")
+                    notes.append(
+                        f"Файл{named} слишком большой для меня: около {round(tokens / 1000)} тыс. токенов, "
+                        f"а я читаю до {cap // 1000} тыс. Пришли часть покороче."
+                    )
+                    continue
+            try:
+                file_id = await self.llm.upload(
+                    f.data, f.name or ("photo.jpg" if kind == "image" else "file.pdf"), f.media_type, ttl
+                )
+            except Exception:
+                log.exception("User %s: could not upload a %s", user.id, f.media_type)
+                labels.append(f"{label}: не удалось загрузить")
+                notes.append(f"Не получилось загрузить {what}. Попробуй прислать ещё раз.")
+                continue
+            kept.append((kind, f.media_type, file_id, f.name))
+            labels.append(label)
+        return kept, labels, notes
 
     async def on_button(
         self, user_id: int, name: str | None, action: str, task_id: int, username: str | None = None,
@@ -530,21 +644,25 @@ class Core:
         return "\n".join(lines)
 
     def _messages(self, user: User, why: str) -> list[dict]:
+        """The conversation as content blocks: one text block per stored message, and the files
+        the person sent before their message's text while they are recent."""
         history = self.storage.recent_messages(user.id, self.settings.history_limit)
+        files = self.storage.live_attachments([m.id for m in history if m.sender == "user"], utcnow())
         tz = self.tz(user)
         messages: list[dict] = []
         for m in history:
             role = "user" if m.sender == "user" else "assistant"
-            text = f"[{self._stamp(m.created_at, tz)}] {m.text}"
+            blocks = [file_block(a.kind, a.file_id, a.name) for a in files.get(m.id, [])]
+            blocks.append({"type": "text", "text": f"[{self._stamp(m.created_at, tz)}] {m.text}"})
             if messages and messages[-1]["role"] == role:
-                messages[-1]["content"] += "\n\n" + text
+                messages[-1]["content"].extend(blocks)
             else:
-                messages.append({"role": role, "content": text})
-        context = self._context(user, why)
+                messages.append({"role": role, "content": blocks})
+        context = {"type": "text", "text": self._context(user, why)}
         if messages and messages[-1]["role"] == "user":
-            messages[-1]["content"] = context + "\n\n" + messages[-1]["content"]
+            messages[-1]["content"].insert(0, context)
         else:
-            messages.append({"role": "user", "content": context})
+            messages.append({"role": "user", "content": [context]})
         if messages[0]["role"] != "user":
-            messages.insert(0, {"role": "user", "content": "(conversation started)"})
+            messages.insert(0, {"role": "user", "content": [{"type": "text", "text": "(conversation started)"}]})
         return messages

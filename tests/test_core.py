@@ -26,17 +26,50 @@ def turn(message="ok", **kw) -> Turn:
     )
 
 
+def flat(content) -> str:
+    """Message content as one string, files as «[image file-1]», so tests can look for text in it."""
+    if isinstance(content, str):
+        return content
+    parts = []
+    for block in content:
+        if block["type"] == "text":
+            parts.append(block["text"])
+        else:
+            parts.append(f"[{block['type']} {block['source']['file_id']}]")
+    return "\n\n".join(parts)
+
+
 class FakeLLM:
     def __init__(self, *turns: Turn):
         self.turns = list(turns)
-        self.calls: list[tuple[str, list[dict]]] = []
+        self.calls: list[tuple[str, list[dict]]] = []  # content flattened to strings
+        self.raw: list[list[dict]] = []  # messages exactly as the model got them
         self.default = turn  # what to answer once `turns` run out
+        self.uploads: list[tuple[str, str, int]] = []
+        self.counted: list[list[dict]] = []
+        self.deleted: list[str] = []
+        self.file_tokens = 1500
+        self.upload_fails = False
 
     usage = Usage(input_tokens=5000, output_tokens=500)  # $0.02 + $0.01 at default prices
 
     async def think(self, system, messages):
-        self.calls.append((system, messages))
+        self.raw.append(messages)
+        self.calls.append((system, [{**m, "content": flat(m["content"])} for m in messages]))
         return (self.turns.pop(0) if self.turns else self.default()), self.usage
+
+    async def upload(self, data, name, media_type, ttl_seconds):
+        if self.upload_fails:
+            raise RuntimeError("upload failed")
+        self.uploads.append((name, media_type, ttl_seconds))
+        return f"file-{len(self.uploads)}"
+
+    async def count_tokens(self, content):
+        self.counted.append(content)
+        return self.file_tokens
+
+    async def delete(self, file_id):
+        self.deleted.append(file_id)
 
     def why(self, call: int = -1) -> str:
         """The "Why you are called now" part of the context the model got."""
@@ -760,3 +793,133 @@ async def test_admin_gives_and_takes_back_a_limit_with_a_command(make_core):
     assert replies[-1] == "Такого пользователя нет." and all(r.startswith("Напиши так") for r in replies[-4:-1])
     await command("2", "5", chat=2)  # not an admin: no answer, no limit
     assert core.daily_budget(2) is None and len(replies) == 7
+
+
+# photos and PDFs ---------------------------------------------------------------
+
+import asyncio  # noqa: E402
+
+from agent.core import IncomingFile  # noqa: E402
+from agent.llm import TURN_FORMAT, ThinkError, parse_turn  # noqa: E402
+
+JPG = IncomingFile(b"jpg", "image/jpeg")
+PDF = IncomingFile(b"pdf", "application/pdf", "план.pdf")
+
+
+async def test_photo_and_pdf_reach_the_model_while_recent(make_core, clock):
+    core = make_core(file_hours=2)
+    await core.on_message(2, None, "что скажешь?", files=[JPG, PDF])
+    content = core.llm.raw[-1][-1]["content"]
+    assert [b["type"] for b in content] == ["text", "image", "document", "text"]  # context, files, message
+    assert content[2] == {"type": "document", "source": {"type": "file", "file_id": "file-2"}, "title": "план.pdf"}
+    assert content[-1]["text"].endswith("[фото, PDF «план.pdf»] что скажешь?")
+    assert core.llm.uploads[0] == ("photo.jpg", "image/jpeg", 3 * 3600)  # outlives the 2 hours the model sees it
+    clock.advance(hours=1)
+    await core.on_message(2, None, "а ещё?")
+    assert any("[image file-1]" in m["content"] for m in core.llm.calls[-1][1])
+    clock.advance(hours=1, minutes=1)
+    await core.on_message(2, None, "а теперь?")
+    seen = "\n".join(m["content"] for m in core.llm.calls[-1][1])
+    assert "file-1" not in seen and "[фото, PDF «план.pdf»] что скажешь?" in seen  # the label stays
+
+
+async def test_big_pdf_from_a_non_admin_is_turned_down(make_core):
+    core = make_core(max_file_tokens=1000)  # the fake counts 1500 tokens in a file
+    reply = await core.on_message(2, None, "", files=[PDF])
+    assert reply.text == "" and "слишком большой" in reply.notice and "план.pdf" in reply.notice
+    assert core.llm.calls == [] and core.llm.uploads == []  # counted first, never uploaded
+    # With a caption the model still gets the message and knows the file wasn't read.
+    reply = await core.on_message(2, None, "вот план", files=[PDF])
+    assert reply.text == "ok" and "слишком большой" in reply.notice
+    assert "[PDF «план.pdf»: слишком большой файл, не прочитан] вот план" in core.llm.calls[-1][1][-1]["content"]
+
+
+async def test_admin_files_are_not_counted(make_core):
+    core = make_core(admin_user_ids={1}, max_file_tokens=1000)
+    reply = await core.on_message(1, None, "", files=[PDF])
+    assert reply.text == "ok" and core.llm.counted == [] and len(core.llm.uploads) == 1
+
+
+async def test_failed_upload_and_unknown_format_are_explained(make_core):
+    core = make_core()
+    core.llm.upload_fails = True
+    reply = await core.on_message(2, None, "", files=[JPG])
+    assert reply == Reply("", notice="Не получилось загрузить фото. Попробуй прислать ещё раз.")
+    reply = await core.on_message(2, None, "", files=[IncomingFile(b"", "application/zip", "архив.zip")])
+    assert reply.notice.startswith("Файл «архив.zip» я не прочитаю") and core.llm.calls == []
+
+
+def test_answer_is_parsed_after_the_stream_even_after_a_fallback():
+    good = turn("hi").model_dump_json()
+    split = [SimpleNamespace(type="text", text=good[:10]), SimpleNamespace(type="fallback"),
+             SimpleNamespace(type="text", text=good[10:])]
+    assert parse_turn(split, "end_turn", Usage()).message == "hi"  # a continuation: the parts joined
+    retold = [SimpleNamespace(type="text", text='{"message": "по'), SimpleNamespace(type="text", text=good)]
+    assert parse_turn(retold, "end_turn", Usage()).message == "hi"  # a full answer after a partial one
+    with pytest.raises(ThinkError) as error:
+        parse_turn([SimpleNamespace(type="text", text='{"message": "')], "max_tokens", Usage(output_tokens=7))
+    assert error.value.usage.output_tokens == 7  # the spend is still recorded
+    assert TURN_FORMAT["schema"]["additionalProperties"] is False
+
+
+def media_update(message, chat=1):
+    return SimpleNamespace(
+        effective_chat=SimpleNamespace(id=chat, type="private", username=None),
+        effective_message=message,
+        effective_user=SimpleNamespace(first_name="Виктор", username=None),
+    )
+
+
+class TgFile:
+    def __init__(self, data, size=100):
+        self.data, self.file_size = data, size
+
+    async def get_file(self):
+        return self
+
+    async def download_as_bytearray(self):
+        return bytearray(self.data)
+
+
+def quiet_bot(core):
+    bot = TelegramBot(core.settings, core)
+    bot.album_wait = 0.01
+    sent = []
+
+    async def send(chat_id, reply):
+        sent.append(reply)
+
+    async def typing(chat_id):
+        pass
+
+    bot._send, bot._typing = send, typing
+    return bot, sent
+
+
+async def test_album_goes_to_the_model_as_one_message(make_core):
+    core = make_core()
+    bot, sent = quiet_bot(core)
+
+    def photo(data, caption=None):
+        return media_update(SimpleNamespace(
+            photo=[TgFile(b"thumb"), TgFile(data)], document=None, caption=caption,
+            media_group_id="album-1", reply_to_message=None,
+        ))
+
+    await bot._media(photo(b"one", caption="смотри"), None)
+    await bot._media(photo(b"two"), None)
+    await asyncio.sleep(0.05)
+    assert len(core.llm.calls) == 1 and len(core.llm.uploads) == 2
+    assert core.llm.calls[0][1][-1]["content"].endswith("[фото, фото] смотри")
+    assert sent[-1].text == "ok"
+
+
+async def test_document_too_big_for_telegram_is_explained_without_the_model(make_core):
+    core = make_core()
+    bot, sent = quiet_bot(core)
+    doc = SimpleNamespace(mime_type="application/pdf", file_name="том.pdf", file_size=30 * 1024 * 1024)
+    await bot._media(media_update(SimpleNamespace(
+        photo=None, document=doc, caption=None, media_group_id=None, reply_to_message=None,
+    )), None)
+    assert sent == [Reply("", notice="Файл «том.pdf» больше 20 МБ, а Telegram не даёт ботам скачивать такие.")]
+    assert core.llm.calls == [] and core.llm.uploads == []

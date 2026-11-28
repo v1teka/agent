@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 from collections import defaultdict
@@ -16,13 +17,16 @@ from telegram.ext import (
 
 from . import grants
 from .config import Settings
-from .core import BLOCKED, BUTTONS, Core, Reply, can_press
+from .core import BLOCKED, BUTTONS, Core, IncomingFile, Reply, can_press, file_kind
 from .schedule import ACTIVE, COOLING, DORMANT, LAST_CALL, local_day_start, parse_timezone, zone_label
 from .storage import utcnow
 
 log = logging.getLogger(__name__)
 
 TELEGRAM_LIMIT = 4000
+TELEGRAM_DOWNLOAD_LIMIT = 20 * 1024 * 1024  # the Bot API won't give a bot bigger files
+# Photos sent together come as separate messages; wait this long for the rest of the album.
+ALBUM_WAIT_SECONDS = 1.5
 
 HELP = (
     "Я пишу первым: утром даю задание на день, вечером спрашиваю, как прошло, если задание ещё "
@@ -30,7 +34,8 @@ HELP = (
     "Под заданием есть кнопки «✅ Готово» и «🔄 Поменять»: отметить задание или попросить другое "
     "можно в одно касание. Можно и просто написать.\n\n"
     "Если долго не отвечаешь, я пишу реже, а потом замолкаю, пока не напишешь. Писать можно когда "
-    "угодно и о чём угодно: каждая мелочь о тебе помогает подбирать задания точнее.\n\n"
+    "угодно и о чём угодно: каждая мелочь о тебе помогает подбирать задания точнее. Фото, "
+    "скриншоты и PDF тоже присылай, я их посмотрю.\n\n"
     "/me — что я о тебе помню\n"
     "/forget N — забыть факт номер N\n"
     "/tasks — последние задания\n"
@@ -97,6 +102,9 @@ class TelegramBot:
         self.core = core
         self.storage = core.storage
         self.app = Application.builder().token(settings.telegram_token).build()
+        self.album_wait = ALBUM_WAIT_SECONDS
+        self._albums: dict[tuple[int, str], list[Update]] = {}
+        self._tasks: set[asyncio.Task] = set()  # albums waiting for their last photo
         self._register()
 
     def run(self) -> None:
@@ -125,6 +133,7 @@ class TelegramBot:
         add(CommandHandler("unblock", self._unblock, filters=private))
         add(CommandHandler("limit", self._limit, filters=private))
         add(MessageHandler(private & filters.TEXT & ~filters.COMMAND, self._text))
+        add(MessageHandler(private & (filters.PHOTO | filters.Document.ALL), self._media))
         add(CallbackQueryHandler(self._button, pattern=rf"^{TASK_BUTTON}:"))
         self.app.add_error_handler(self._error)
 
@@ -155,7 +164,11 @@ class TelegramBot:
                     log.exception("Could not alert admin %s", admin)
 
     async def _send(self, chat_id: int, reply: Reply | None) -> None:
-        if not reply or not reply.text:
+        if not reply:
+            return
+        if reply.notice:
+            await self.app.bot.send_message(chat_id, reply.notice)
+        if not reply.text:
             return
         parts = _chunks(reply.text)
         for i, part in enumerate(parts):
@@ -193,11 +206,18 @@ class TelegramBot:
         chat_id = update.effective_chat.id
         await context.bot.send_chat_action(chat_id, ChatAction.TYPING)
         message = update.effective_message
-        quoted = message.reply_to_message
-        reply_to = (quoted.text or quoted.caption) if quoted else None
         reply = await self.core.on_message(
-            chat_id, self._name(update), message.text, self._username(update), reply_to=reply_to
+            chat_id, self._name(update), message.text, self._username(update), reply_to=self._quoted(message)
         )
+        await self._answer(message, chat_id, reply)
+
+    @staticmethod
+    def _quoted(message) -> str | None:
+        """The text of the message this one replies to in Telegram, if any."""
+        quoted = message.reply_to_message
+        return (quoted.text or quoted.caption) if quoted else None
+
+    async def _answer(self, message, chat_id: int, reply: Reply | None) -> None:
         if reply and reply.reaction:
             try:
                 await message.set_reaction(reply.reaction)
@@ -205,6 +225,74 @@ class TelegramBot:
                 log.warning("Could not react to a message from %s", chat_id, exc_info=True)
         await self._send(chat_id, reply)
         await self._flush_alerts()
+
+    async def _typing(self, chat_id: int) -> None:
+        try:
+            await self.app.bot.send_chat_action(chat_id, ChatAction.TYPING)
+        except TelegramError:
+            pass  # only a hint for the person
+
+    async def _media(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """A photo or a document. Photos of one album come as separate messages, so they are
+        collected for a moment and go to the model together."""
+        if not await self._allowed(update):
+            return
+        group = update.effective_message.media_group_id
+        if not group:
+            await self._files([update])
+            return
+        key = (update.effective_chat.id, group)
+        self._albums.setdefault(key, []).append(update)
+        if len(self._albums[key]) == 1:
+            task = asyncio.create_task(self._album_later(key))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+
+    async def _album_later(self, key: tuple[int, str]) -> None:
+        await asyncio.sleep(self.album_wait)
+        updates = self._albums.pop(key, [])
+        try:
+            await self._files(updates)
+        except Exception:
+            log.exception("Album from %s failed", key[0])
+            try:
+                await self.app.bot.send_message(key[0], "Что-то пошло не так, попробуй ещё раз чуть позже.")
+            except TelegramError:
+                pass
+
+    async def _files(self, updates: list[Update]) -> None:
+        first = updates[0]
+        chat_id = first.effective_chat.id
+        await self._typing(chat_id)
+        files, captions, problems = [], [], []
+        for u in updates:
+            m = u.effective_message
+            if m.caption:
+                captions.append(m.caption)
+            if m.photo:
+                source, media_type, name = m.photo[-1], "image/jpeg", ""
+            elif m.document:
+                source, media_type, name = m.document, m.document.mime_type or "", m.document.file_name or ""
+            else:
+                continue
+            if (source.file_size or 0) > TELEGRAM_DOWNLOAD_LIMIT:
+                named = f" «{name}»" if name else ""
+                problems.append(f"Файл{named} больше 20 МБ, а Telegram не даёт ботам скачивать такие.")
+                continue
+            if file_kind(media_type) is None:
+                files.append(IncomingFile(b"", media_type, name))  # not downloaded: the core explains
+                continue
+            tg_file = await source.get_file()
+            files.append(IncomingFile(bytes(await tg_file.download_as_bytearray()), media_type, name))
+        if problems:
+            await self._send(chat_id, Reply("", notice="\n".join(problems)))
+        if not files and not captions:
+            return
+        reply = await self.core.on_message(
+            chat_id, self._name(first), "\n".join(captions), self._username(first),
+            reply_to=self._quoted(first.effective_message), files=files,
+        )
+        await self._answer(first.effective_message, chat_id, reply)
 
     async def _button(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query

@@ -77,10 +77,23 @@ CREATE TABLE IF NOT EXISTS grants (
     expires_at TEXT,                      -- NULL: no end date
     revoked_at TEXT
 );
+-- Photos and PDFs the person sent, stored with the Files API; the model sees them until expires_at.
+CREATE TABLE IF NOT EXISTS attachments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,          -- the message they came with
+    kind TEXT NOT NULL,                   -- 'image' | 'document'
+    media_type TEXT NOT NULL,
+    file_id TEXT NOT NULL,                -- Files API id; the file deletes itself a bit after expires_at
+    name TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_usage_time ON usage (created_at, user_id);
 CREATE INDEX IF NOT EXISTS idx_checkins_due ON checkins (status, due_at);
 CREATE INDEX IF NOT EXISTS idx_messages_user ON messages (user_id, id);
 CREATE INDEX IF NOT EXISTS idx_grants_user ON grants (user_id, kind);
+CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments (message_id);
 """
 
 
@@ -141,6 +154,18 @@ class Message:
     text: str
     proactive: bool
     created_at: datetime
+    id: int = 0
+
+
+@dataclass
+class Attachment:
+    id: int
+    message_id: int
+    kind: str  # 'image' | 'document'
+    media_type: str
+    file_id: str
+    name: str
+    expires_at: datetime
 
 
 @dataclass
@@ -267,9 +292,9 @@ class Storage:
 
     # messages --------------------------------------------------------------
 
-    def add_message(self, user_id: int, sender: str, text: str, proactive: bool = False) -> None:
+    def add_message(self, user_id: int, sender: str, text: str, proactive: bool = False) -> int:
         now = _iso(utcnow())
-        self.db.execute(
+        cur = self.db.execute(
             "INSERT INTO messages (user_id, sender, text, proactive, created_at) VALUES (?, ?, ?, ?, ?)",
             (user_id, sender, text, int(proactive), now),
         )
@@ -284,21 +309,23 @@ class Storage:
                 (user_id,),
             )
         self.db.commit()
+        return cur.lastrowid
 
     def recent_messages(self, user_id: int, limit: int) -> list[Message]:
         rows = self.db.execute(
             "SELECT * FROM messages WHERE user_id = ? ORDER BY id DESC LIMIT ?", (user_id, limit)
         ).fetchall()
-        return [
-            Message(r["sender"], r["text"], bool(r["proactive"]), _dt(r["created_at"]))
-            for r in reversed(rows)
-        ]
+        return [self._message(r) for r in reversed(rows)]
 
     def messages_since(self, user_id: int, since: datetime) -> list[Message]:
         rows = self.db.execute(
             "SELECT * FROM messages WHERE user_id = ? AND created_at >= ? ORDER BY id", (user_id, _iso(since))
         ).fetchall()
-        return [Message(r["sender"], r["text"], bool(r["proactive"]), _dt(r["created_at"])) for r in rows]
+        return [self._message(r) for r in rows]
+
+    @staticmethod
+    def _message(r: sqlite3.Row) -> Message:
+        return Message(r["sender"], r["text"], bool(r["proactive"]), _dt(r["created_at"]), r["id"])
 
     def last_proactive_at(self, user_id: int) -> datetime | None:
         row = self.db.execute(
@@ -528,6 +555,36 @@ class Storage:
         )
         self.db.commit()
         return cur.rowcount
+
+    # attachments -----------------------------------------------------------
+
+    def add_attachment(
+        self, user_id: int, message_id: int, kind: str, media_type: str, file_id: str, name: str,
+        expires_at: datetime,
+    ) -> int:
+        cur = self.db.execute(
+            "INSERT INTO attachments (user_id, message_id, kind, media_type, file_id, name, created_at, expires_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (user_id, message_id, kind, media_type, file_id, name, _iso(utcnow()), _iso(expires_at)),
+        )
+        self.db.commit()
+        return cur.lastrowid
+
+    def live_attachments(self, message_ids: list[int], now: datetime) -> dict[int, list[Attachment]]:
+        """Files of these messages that the model still sees, by message id, in the order they came."""
+        if not message_ids:
+            return {}
+        marks = ",".join("?" * len(message_ids))
+        rows = self.db.execute(
+            f"SELECT * FROM attachments WHERE message_id IN ({marks}) AND expires_at > ? ORDER BY id",
+            (*message_ids, _iso(now)),
+        ).fetchall()
+        found: dict[int, list[Attachment]] = {}
+        for r in rows:
+            found.setdefault(r["message_id"], []).append(Attachment(
+                r["id"], r["message_id"], r["kind"], r["media_type"], r["file_id"], r["name"], _dt(r["expires_at"]),
+            ))
+        return found
 
     @staticmethod
     def _grant(r: sqlite3.Row) -> Grant:
