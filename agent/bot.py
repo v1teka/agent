@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections import defaultdict
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction, ChatType
@@ -13,6 +14,7 @@ from telegram.ext import (
     Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters,
 )
 
+from . import grants
 from .config import Settings
 from .core import BLOCKED, BUTTONS, Core, Reply, can_press
 from .schedule import ACTIVE, COOLING, DORMANT, LAST_CALL, local_day_start, parse_timezone, zone_label
@@ -43,7 +45,9 @@ ADMIN_HELP = (
     "/stats — кто сколько потратил\n"
     "/engagement [дней] — кто как отвечает, по умолчанию за 7 дней\n"
     "/block ID — заблокировать пользователя\n"
-    "/unblock ID — разблокировать"
+    "/unblock ID — разблокировать\n"
+    "/limit — свои лимиты у людей: /limit ID 5 — $5 в день, /limit ID 5 30 — на 30 дней, "
+    "/limit ID off — снять"
 )
 
 CATEGORY_RU = {
@@ -78,6 +82,15 @@ def _chunks(text: str) -> list[str]:
     return [text[i:i + TELEGRAM_LIMIT] for i in range(0, len(text), TELEGRAM_LIMIT)] or [""]
 
 
+def _parse_usd(text: str) -> float | None:
+    """Dollars as an admin types them: «5», «2.5», «2,5», «$5». None unless a positive amount."""
+    try:
+        value = float(text.strip().strip("$").replace(",", "."))
+    except ValueError:
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
 class TelegramBot:
     def __init__(self, settings: Settings, core: Core):
         self.settings = settings
@@ -110,6 +123,7 @@ class TelegramBot:
         add(CommandHandler("engagement", self._engagement, filters=private))
         add(CommandHandler("block", self._block, filters=private))
         add(CommandHandler("unblock", self._unblock, filters=private))
+        add(CommandHandler("limit", self._limit, filters=private))
         add(MessageHandler(private & filters.TEXT & ~filters.COMMAND, self._text))
         add(CallbackQueryHandler(self._button, pattern=rf"^{TASK_BUTTON}:"))
         self.app.add_error_handler(self._error)
@@ -320,10 +334,14 @@ class TelegramBot:
         day = {r.user_id: r for r in self.storage.usage_report(today)}
         week = {r.user_id: r for r in self.storage.usage_report(today - timedelta(days=6))}
         total = self.storage.usage_report()
-        spent = self.storage.spend_since(today)
+        pooled = self.storage.spend_since(today, pooled_only=True)
+        own = self.storage.spend_since(today) - pooled
+        limits = self._limits_by_user()
         lines = [
-            f"Сегодня потрачено ${spent:.2f} из общего лимита ${self.settings.global_daily_budget_usd:.2f}.",
-            f"Лимит на человека в день: ${self.settings.user_daily_budget_usd:.2f}.",
+            f"Сегодня потрачено ${pooled:.2f} из общего лимита ${self.settings.global_daily_budget_usd:.2f}"
+            + (f" и ещё ${own:.2f} по своим лимитам." if own >= 0.005 else "."),
+            f"Лимит на человека в день: ${self.settings.user_daily_budget_usd:.2f}"
+            + (", свои лимиты: /limit." if limits else "."),
             "",
             "Сегодня · за 7 дней · всего:",
         ]
@@ -331,6 +349,7 @@ class TelegramBot:
             who = _who(r.name, r.username)
             mark = " [заблокирован]" if r.blocked else ""
             mark += " [админ]" if self.settings.is_admin(r.user_id) else ""
+            mark += f" [лимит ${limits[r.user_id]:.2f}]" if r.user_id in limits else ""
             lines.append(
                 f"{who}, id {r.user_id}{mark}: ${day[r.user_id].cost_usd:.2f} ({day[r.user_id].turns} отв.)"
                 f" · ${week[r.user_id].cost_usd:.2f} · ${r.cost_usd:.2f}"
@@ -340,6 +359,82 @@ class TelegramBot:
         lines.append("")
         lines.append("Заблокировать: /block ID")
         await self._send(update.effective_chat.id, Reply("\n".join(lines)))
+
+    def _limits_by_user(self) -> dict[int, float]:
+        """Each person's own daily limit in force; the highest when they have several."""
+        limits: dict[int, float] = {}
+        for g in self.core.limits():
+            limits[g.user_id] = max(limits.get(g.user_id, 0.0), float(g.value))
+        return limits
+
+    def _until(self, expires_at: datetime | None) -> str:
+        return f"до {expires_at.astimezone(self.settings.timezone):%d.%m.%Y}" if expires_at else "бессрочно"
+
+    async def _limit(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """/limit — list; /limit ID 5 [DAYS] — give the person $5 a day; /limit ID off — take it back."""
+        if not await self._admin(update):
+            return
+        reply = update.effective_message.reply_text
+        s = self.settings
+        default = f"${s.user_daily_budget_usd:.2f}"
+        args = context.args or []
+        if not args:
+            lines = [
+                f"Обычный лимит: {default} в день на человека и ${s.global_daily_budget_usd:.2f} на всех вместе.",
+                "",
+            ]
+            active = self.core.limits()
+            if active:
+                lines.append("Свои лимиты (их траты не идут в общий):")
+                for g in active:
+                    user = self.storage.get_user(g.user_id)
+                    who = _who(user.name, user.username) if user else "без имени"
+                    paid = " (оплачен)" if g.source == grants.PAYMENT else ""
+                    lines.append(f"{who}, id {g.user_id}: ${float(g.value):.2f} в день, {self._until(g.expires_at)}{paid}")
+            else:
+                lines.append("Своих лимитов пока ни у кого нет.")
+            lines += ["", "Выдать: /limit ID 5 или /limit ID 5 30 (на 30 дней). Снять: /limit ID off"]
+            await self._send(update.effective_chat.id, Reply("\n".join(lines)))
+            return
+        how = (
+            f"Напиши так: /limit ID 5 — $5 в день вместо обычных {default}, /limit ID 5 30 — "
+            "то же на 30 дней, /limit ID off — снять. ID — из /stats."
+        )
+        if len(args) < 2 or not args[0].lstrip("-").isdigit():
+            await reply(how)
+            return
+        target = int(args[0])
+        user = self.storage.get_user(target)
+        if user is None:
+            await reply("Такого пользователя нет.")
+            return
+        who = _who(user.name, user.username)
+        admin_id = update.effective_chat.id
+        if args[1].lower() == "off":
+            if not self.core.remove_limit(target):
+                await reply(f"{who}: своего лимита от админа нет.")
+                return
+            await reply(f"{who}: свой лимит снят, снова {default} в день и общий лимит.")
+            if target != admin_id:
+                await self._tell(target, f"Твой дневной лимит снова обычный: {default}.")
+            return
+        usd = _parse_usd(args[1])
+        days = int(args[2]) if len(args) > 2 and args[2].isdigit() and 0 < int(args[2]) <= 3650 else None
+        if usd is None or (len(args) > 2 and days is None):
+            await reply(how)
+            return
+        grant = self.core.set_limit(target, usd, days, by=admin_id)
+        until = self._until(grant.expires_at)
+        await reply(f"{who}: ${usd:.2f} в день, {until}. Эти траты больше не идут в общий лимит.")
+        if target != admin_id:
+            await self._tell(target, f"Твой дневной лимит теперь ${usd:.2f}, {until}.")
+
+    async def _tell(self, chat_id: int, text: str) -> None:
+        """A note to a person that must not break the command if they can't get it."""
+        try:
+            await self._send(chat_id, Reply(text))
+        except TelegramError:
+            log.warning("Could not tell %s about their limit", chat_id, exc_info=True)
 
     async def _engagement(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._admin(update):

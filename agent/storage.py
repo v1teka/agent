@@ -64,9 +64,23 @@ CREATE TABLE IF NOT EXISTS usage (
     cache_write_tokens INTEGER NOT NULL DEFAULT 0,
     cost_usd REAL NOT NULL
 );
+-- One person gets more than the default, until an optional end date. See grants.py.
+CREATE TABLE IF NOT EXISTS grants (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,                   -- what is raised: 'daily_budget'; later e.g. 'effort'
+    value TEXT NOT NULL,                  -- the new value: '5.00' (USD a day); later e.g. 'high'
+    source TEXT NOT NULL,                 -- 'admin'; 'payment' once people can pay
+    granted_by INTEGER,                   -- the admin's Telegram id, for source 'admin'
+    reference TEXT NOT NULL DEFAULT '',   -- the payment id, for source 'payment'
+    created_at TEXT NOT NULL,
+    expires_at TEXT,                      -- NULL: no end date
+    revoked_at TEXT
+);
 CREATE INDEX IF NOT EXISTS idx_usage_time ON usage (created_at, user_id);
 CREATE INDEX IF NOT EXISTS idx_checkins_due ON checkins (status, due_at);
 CREATE INDEX IF NOT EXISTS idx_messages_user ON messages (user_id, id);
+CREATE INDEX IF NOT EXISTS idx_grants_user ON grants (user_id, kind);
 """
 
 
@@ -88,6 +102,10 @@ MIGRATIONS = {
         "username": "TEXT",
         "blocked": "INTEGER NOT NULL DEFAULT 0",
         "tz": "TEXT",  # IANA time zone of the person; NULL means the bot's default
+    },
+    "usage": {
+        # Counts against the shared GLOBAL_DAILY_BUDGET_USD. Spend under a personal limit doesn't.
+        "pooled": "INTEGER NOT NULL DEFAULT 1",
     },
 }
 
@@ -149,6 +167,19 @@ class Checkin:
     due_at: datetime
     kind: str
     reason: str
+
+
+@dataclass
+class Grant:
+    id: int
+    user_id: int
+    kind: str
+    value: str
+    source: str
+    granted_by: int | None
+    reference: str
+    created_at: datetime
+    expires_at: datetime | None
 
 
 class Storage:
@@ -357,21 +388,24 @@ class Storage:
 
     def add_usage(
         self, user_id: int, input_tokens: int, output_tokens: int,
-        cache_read: int, cache_write: int, cost_usd: float,
+        cache_read: int, cache_write: int, cost_usd: float, pooled: bool = True,
     ) -> None:
+        """`pooled`: the spend counts against the shared daily limit; False under a personal one."""
         self.db.execute(
             "INSERT INTO usage (user_id, created_at, input_tokens, output_tokens, cache_read_tokens,"
-            " cache_write_tokens, cost_usd) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (user_id, _iso(utcnow()), input_tokens, output_tokens, cache_read, cache_write, cost_usd),
+            " cache_write_tokens, cost_usd, pooled) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (user_id, _iso(utcnow()), input_tokens, output_tokens, cache_read, cache_write, cost_usd, int(pooled)),
         )
         self.db.commit()
 
-    def spend_since(self, since: datetime, user_id: int | None = None) -> float:
+    def spend_since(self, since: datetime, user_id: int | None = None, pooled_only: bool = False) -> float:
         query = "SELECT COALESCE(SUM(cost_usd), 0) FROM usage WHERE created_at >= ?"
         args: tuple = (_iso(since),)
         if user_id is not None:
             query += " AND user_id = ?"
             args += (user_id,)
+        if pooled_only:
+            query += " AND pooled = 1"
         return self.db.execute(query, args).fetchone()[0]
 
     def usage_report(self, since: datetime | None = None) -> list[UsageRow]:
@@ -453,3 +487,51 @@ class Storage:
     @staticmethod
     def _checkin(r: sqlite3.Row) -> Checkin:
         return Checkin(r["id"], r["user_id"], _dt(r["due_at"]), r["kind"], r["reason"])
+
+    # grants ----------------------------------------------------------------
+
+    def add_grant(
+        self, user_id: int, kind: str, value: str, source: str, now: datetime,
+        expires_at: datetime | None = None, granted_by: int | None = None, reference: str = "",
+    ) -> int:
+        cur = self.db.execute(
+            "INSERT INTO grants (user_id, kind, value, source, granted_by, reference, created_at, expires_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (user_id, kind, value, source, granted_by, reference, _iso(now), _iso(expires_at) if expires_at else None),
+        )
+        self.db.commit()
+        return cur.lastrowid
+
+    def get_grant(self, grant_id: int) -> Grant | None:
+        row = self.db.execute("SELECT * FROM grants WHERE id = ?", (grant_id,)).fetchone()
+        return self._grant(row) if row else None
+
+    def active_grants(self, now: datetime, user_id: int | None = None, kind: str | None = None) -> list[Grant]:
+        """Grants in force at `now`, newest first; everyone's when `user_id` is None."""
+        query = "SELECT * FROM grants WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)"
+        args: tuple = (_iso(now),)
+        if user_id is not None:
+            query += " AND user_id = ?"
+            args += (user_id,)
+        if kind is not None:
+            query += " AND kind = ?"
+            args += (kind,)
+        rows = self.db.execute(query + " ORDER BY id DESC", args).fetchall()
+        return [self._grant(r) for r in rows]
+
+    def revoke_grants(self, user_id: int, kind: str, source: str, now: datetime) -> int:
+        """End the person's grants of this kind from this source that are still in force."""
+        cur = self.db.execute(
+            "UPDATE grants SET revoked_at = ? WHERE user_id = ? AND kind = ? AND source = ?"
+            " AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+            (_iso(now), user_id, kind, source, _iso(now)),
+        )
+        self.db.commit()
+        return cur.rowcount
+
+    @staticmethod
+    def _grant(r: sqlite3.Row) -> Grant:
+        return Grant(
+            r["id"], r["user_id"], r["kind"], r["value"], r["source"], r["granted_by"], r["reference"],
+            _dt(r["created_at"]), _dt(r["expires_at"]),
+        )

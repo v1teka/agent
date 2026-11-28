@@ -647,3 +647,116 @@ async def test_telegram_puts_the_reaction_on_their_message(make_core, fails):
     # No text to send: a network call to Telegram would fail the test.
     await bot._text(update, SimpleNamespace(bot=SimpleNamespace(send_chat_action=nothing)))
     assert message.reactions == ([] if fails else ["❤"])
+
+
+# personal limits -------------------------------------------------------------
+
+from agent import grants  # noqa: E402
+
+LONG_AGO = datetime(2000, 1, 1, tzinfo=timezone.utc)
+
+
+async def test_own_limit_replaces_the_default_and_stays_out_of_the_shared_pool(make_core):
+    core = make_core(user_daily_budget_usd=0.05, global_daily_budget_usd=0.05)
+    core.set_limit(2, 1.0, by=1)
+    for text in ("1", "2", "3"):  # $0.09 in all: over the default, within their own $1
+        assert (await core.on_message(2, None, text)).text == "ok"
+    # Their spend didn't eat the shared pool: someone else still gets answers.
+    assert (await core.on_message(3, None, "1")).text == "ok"
+    assert core.storage.spend_since(LONG_AGO, pooled_only=True) == pytest.approx(0.03)
+    assert core.storage.spend_since(LONG_AGO) == pytest.approx(0.12)
+
+
+async def test_own_limit_is_also_a_ceiling(make_core):
+    core = make_core()
+    core.set_limit(2, 0.05, by=1)
+    assert (await core.on_message(2, None, "1")).text == "ok"
+    assert (await core.on_message(2, None, "2")).text == "ok"  # $0.06 spent after this one
+    assert (await core.on_message(2, None, "3")).text == DAY_LIMIT
+
+
+async def test_admin_with_own_limit_gets_a_ceiling_and_leaves_the_pool_to_others(make_core):
+    core = make_core(global_daily_budget_usd=0.05, admin_user_ids={1})
+    core.set_limit(1, 0.05, by=1)
+    assert (await core.on_message(1, None, "1")).text == "ok"
+    assert (await core.on_message(1, None, "2")).text == "ok"
+    assert (await core.on_message(1, None, "3")).text == DAY_LIMIT
+    assert (await core.on_message(2, None, "hi")).text == "ok"  # the admin's $0.06 is not in the pool
+
+
+async def test_limit_ends_on_its_date_is_replaced_and_taken_back(make_core, clock):
+    core = make_core()
+    grant = core.set_limit(2, 1.0, days=30, by=1)
+    assert (grant.source, grant.granted_by, grant.expires_at) == (grants.ADMIN, 1, clock.now + timedelta(days=30))
+    assert core.daily_budget(2) == 1.0
+    core.set_limit(2, 0.2, by=1)  # an admin's new limit replaces the old one, even a lower one
+    assert core.daily_budget(2) == 0.2
+    assert [g.value for g in core.limits()] == ["0.20"]
+    # A paid limit is recorded the same way and wins when higher; taking back the admin's one keeps it.
+    grants.give(core.storage, 2, grants.BUDGET, "3.00", grants.PAYMENT, clock.now, days=1, reference="charge-1")
+    assert core.daily_budget(2) == 3.0
+    assert core.remove_limit(2) and not core.remove_limit(2)
+    assert core.daily_budget(2) == 3.0
+    clock.advance(days=1)
+    assert core.daily_budget(2) is None and core.limits() == []
+
+
+def test_spend_recorded_before_personal_limits_counts_against_the_pool(tmp_path):
+    import sqlite3
+    db = tmp_path / "old.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE usage (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,"
+                " created_at TEXT NOT NULL, input_tokens INTEGER NOT NULL, output_tokens INTEGER NOT NULL,"
+                " cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0,"
+                " cost_usd REAL NOT NULL)")
+    con.execute("INSERT INTO usage (user_id, created_at, input_tokens, output_tokens, cost_usd)"
+                " VALUES (1, '2026-11-28T10:00:00+00:00', 1, 1, 0.25)")
+    con.commit(); con.close()
+    assert Storage(db).spend_since(LONG_AGO, pooled_only=True) == pytest.approx(0.25)
+
+
+async def test_admin_gives_and_takes_back_a_limit_with_a_command(make_core):
+    core = make_core(admin_user_ids={1})
+    core.storage.ensure_user(1, "Виктор", "mentor")
+    core.storage.ensure_user(2, "Маша", "mentor", "masha")
+    bot = TelegramBot(core.settings, core)
+    replies, sent, told = [], [], []
+
+    async def reply_text(text):
+        replies.append(text)
+
+    async def send(chat_id, reply):
+        sent.append(reply.text)
+
+    async def tell(chat_id, text):
+        told.append((chat_id, text))
+
+    bot._send, bot._tell = send, tell
+
+    async def command(*args, chat=1):
+        update = SimpleNamespace(
+            effective_chat=SimpleNamespace(id=chat, type="private", username=None),
+            effective_message=SimpleNamespace(reply_text=reply_text),
+            effective_user=SimpleNamespace(first_name="Виктор", username=None),
+        )
+        await bot._limit(update, SimpleNamespace(args=list(args)))
+
+    await command("2", "5", "30")
+    assert core.daily_budget(2) == 5.0
+    assert replies[-1].startswith("Маша @masha: $5.00 в день, до ")
+    assert told[-1][0] == 2 and told[-1][1].startswith("Твой дневной лимит теперь $5.00, до ")
+    await command("1", "$10")  # to yourself: no note to send
+    assert core.daily_budget(1) == 10.0 and replies[-1] == (
+        "Виктор: $10.00 в день, бессрочно. Эти траты больше не идут в общий лимит."
+    )
+    assert len(told) == 1
+    await command()
+    assert "Маша @masha, id 2: $5.00 в день, до " in sent[-1] and "Виктор, id 1: $10.00 в день, бессрочно" in sent[-1]
+    await command("2", "off")
+    assert core.daily_budget(2) is None and replies[-1] == "Маша @masha: свой лимит снят, снова $0.50 в день и общий лимит."
+    assert told[-1] == (2, "Твой дневной лимит снова обычный: $0.50.")
+    for wrong in (("2",), ("2", "много"), ("2", "5", "навсегда"), ("7", "5")):
+        await command(*wrong)
+    assert replies[-1] == "Такого пользователя нет." and all(r.startswith("Напиши так") for r in replies[-4:-1])
+    await command("2", "5", chat=2)  # not an admin: no answer, no limit
+    assert core.daily_budget(2) is None and len(replies) == 7
