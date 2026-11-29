@@ -83,6 +83,9 @@ Technical rules:
   final version.
 - At most one task per message. "Today" and "tomorrow" are relative to Now in the context.
 - A message that starts with "(В ответ на ...)" is the person replying to that earlier message.
+- A label like [голосовое, 0:42, расшифровка] marks a voice message: you get an automatic
+  transcript, which can mishear words, especially names and terms. Read it with that in mind,
+  restore what's obvious from the context, and ask only if something important is unclear.
 - A label in square brackets like [фото] or [PDF «план.pdf»] marks a file the person sent. While
   it's recent you get the file itself next to the label; later only the label stays, so what you
   said about it then is what you have.
@@ -263,13 +266,14 @@ class Core:
 
     async def on_message(
         self, user_id: int, name: str | None, text: str, username: str | None = None,
-        reply_to: str | None = None, files: list[IncomingFile] | None = None,
+        reply_to: str | None = None, files: list[IncomingFile] | None = None, transcript: bool = False,
     ) -> Reply | None:
         """`reply_to` is the text of the message the person replied to in Telegram, if any.
-        `files` are photos and PDFs that came with the message; `text` is then their caption."""
+        `files` are photos and PDFs that came with the message; `text` is then their caption.
+        `transcript`: the text is a recognized voice message, already limited by its length."""
         user = self._register(user_id, name, username)
         limit = self.settings.max_message_chars
-        if len(text) > limit and not self.settings.is_admin(user_id):
+        if len(text) > limit and not transcript and not self.settings.is_admin(user_id):
             return Reply(f"Слишком длинное сообщение: сократи его до {limit} символов.")
         if refusal := self.refusal(user, incoming=True):
             return Reply(refusal)

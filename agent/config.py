@@ -60,6 +60,10 @@ class Settings:
     max_file_tokens: int = 50000  # one photo or PDF, as the model reads it
     # Photos and PDFs: how long the model sees the file itself; later only its label stays.
     file_hours: int = 2
+    # Voice messages: recognized on the bot's own CPU with faster-whisper (the `voice` extra).
+    voice_model: str = "base"
+    voice_language: str = "ru"  # empty: detect
+    voice_max_seconds: int = 120  # for everyone but admins
     # USD per million tokens, used to estimate spend (defaults: claude-opus-5-5).
     price_input: float = 4.00
     price_output: float = 20.00
@@ -104,6 +108,9 @@ class Settings:
             max_message_chars=int(env("MAX_MESSAGE_CHARS", "2000")),
             max_file_tokens=int(env("MAX_FILE_TOKENS", str(cls.max_file_tokens))),
             file_hours=int(env("FILE_HOURS", str(cls.file_hours))),
+            voice_model=env("VOICE_MODEL", cls.voice_model),
+            voice_language=env("VOICE_LANGUAGE", cls.voice_language),
+            voice_max_seconds=int(env("VOICE_MAX_SECONDS", str(cls.voice_max_seconds))),
             price_input=float(env("PRICE_INPUT_PER_MTOK", "4.00")),
             price_output=float(env("PRICE_OUTPUT_PER_MTOK", "20.00")),
             price_cache_read=float(env("PRICE_CACHE_READ_PER_MTOK", "0.20")),

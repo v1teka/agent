@@ -6,6 +6,7 @@ from .core import Core
 from .llm import ClaudeLLM
 from .roles import build_role
 from .storage import Storage
+from . import voice
 
 
 def main() -> None:
@@ -19,7 +20,13 @@ def main() -> None:
         llm=ClaudeLLM(settings.model, settings.effort, settings.max_output_tokens),
         role=build_role(settings.role, settings),
     )
-    TelegramBot(settings, core).run()
+    transcriber = None
+    if voice.available():
+        language = settings.voice_language.strip() or None
+        transcriber = voice.Transcriber(settings.voice_model, settings.db_path.parent / "whisper", language)
+    else:
+        logging.getLogger(__name__).warning("faster-whisper is not installed: voice messages get a request for text")
+    TelegramBot(settings, core, transcriber).run()
 
 
 if __name__ == "__main__":
