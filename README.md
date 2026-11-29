@@ -142,7 +142,8 @@ bot.py                                    ← Telegram
    на сервере, в `/opt/agent/.env`), проверит, что Telegram и Claude отвечают с этого сервера,
    и запустит бота. Он перезапускается сам после сбоев и перезагрузки сервера.
 5. Напиши боту `/start`, а потом `/id`, и впиши свой id в `ADMIN_USER_IDS` в `/opt/agent/.env`
-   (если не ввёл его при установке). Перезапусти: `cd /opt/agent && docker compose restart`.
+   (если не ввёл его при установке). Пересоздай контейнер: `cd /opt/agent && docker compose up -d --force-recreate bot`. Обычный
+   `docker compose restart` новые значения из `.env` не подхватывает.
 
 Обновить бота до свежей версии: выполнить ту же команду установки ещё раз, настройки и память сохранятся.
 Логи: `cd /opt/agent && docker compose logs -f`.
