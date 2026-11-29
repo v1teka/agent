@@ -36,7 +36,7 @@ HELP = (
     "Если долго не отвечаешь, я пишу реже, а потом замолкаю, пока не напишешь. Писать можно когда "
     "угодно и о чём угодно: каждая мелочь о тебе помогает подбирать задания точнее. Фото, "
     "скриншоты и PDF тоже присылай, я их посмотрю.\n\n"
-    "/me — что я о тебе помню\n"
+    "/me — что я о тебе помню: факты и рабочие заметки\n"
     "/forget N — забыть факт номер N\n"
     "/tasks — последние задания\n"
     "/pause — перестать писать первым\n"
@@ -327,7 +327,9 @@ class TelegramBot:
         if not await self._allowed(update):
             return
         facts = self.storage.facts(update.effective_chat.id)
-        if not facts:
+        user = self.storage.get_user(update.effective_chat.id)
+        notes = user.notes if user else ""
+        if not facts and not notes:
             await update.effective_message.reply_text(
                 "Пока я почти ничего о тебе не знаю. Расскажи что угодно: чем занимаешься, "
                 "что нравится, чего хочешь. Чем больше знаю, тем точнее задания."
@@ -342,9 +344,13 @@ class TelegramBot:
             lines.extend(items)
             lines.append("")
         empty = [CATEGORY_RU[c] for c in CATEGORY_RU if c not in groups and c != "other"]
-        if empty:
+        if empty and facts:
             lines.append("Пока пусто: " + ", ".join(empty).lower() + ". Можешь рассказать в любой момент.")
-        lines.append("Забыть факт: /forget N")
+        if facts:
+            lines.append("Забыть факт: /forget N")
+        if notes:
+            lines += ["", "Мои рабочие заметки о тебе:", notes, "",
+                      "Поправить или стереть заметки: просто попроси меня."]
         await self._send(update.effective_chat.id, Reply("\n".join(lines)))
 
     async def _forget(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

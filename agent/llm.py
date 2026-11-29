@@ -70,6 +70,19 @@ class Turn(BaseModel):
             "the one in the context. Null otherwise."
         )
     )
+    notes_add: list[str] = Field(
+        description=(
+            "Lines to add to your working notes about this person: what you want in view in every "
+            "conversation from now on, e.g. a goal and where it stands, a project with the context "
+            "they gave you, a plan or an agreement. Not one-line facts about them (those go to new_facts)."
+        )
+    )
+    notes_rewrite: str | None = Field(
+        description=(
+            "The whole new text of your working notes, only when they need reorganizing or something "
+            "in them is outdated or wrong. Null to keep them as they are."
+        )
+    )
 
 
 @dataclass(frozen=True)
@@ -78,6 +91,12 @@ class Usage:
     output_tokens: int = 0
     cache_read: int = 0
     cache_write: int = 0
+
+    def __add__(self, other: Usage) -> Usage:
+        return Usage(
+            self.input_tokens + other.input_tokens, self.output_tokens + other.output_tokens,
+            self.cache_read + other.cache_read, self.cache_write + other.cache_write,
+        )
 
 
 class ThinkError(RuntimeError):
@@ -89,8 +108,22 @@ class ThinkError(RuntimeError):
 
 
 SILENT = Turn(
-    message="", reaction=None, new_facts=[], new_task=None, task_updates=[], follow_ups=[], timezone=None
+    message="", reaction=None, new_facts=[], new_task=None, task_updates=[], follow_ups=[], timezone=None,
+    notes_add=[], notes_rewrite=None,
 )
+
+# Anthropic's server-side tools: they run on Anthropic's side within the request.
+# - web_fetch reads a page the person linked, or one a fetched page links to. No fee beyond the
+#   tokens of the page; at most 3 pages a turn and about 20k tokens each.
+# - code_execution runs Python in a sandbox without internet, for calculations. With it, web fetch
+#   is the basic version: the one with built-in filtering brings its own sandbox, and two sandboxes
+#   confuse the model.
+TOOLS = [
+    {"type": "web_fetch_20250910", "name": "web_fetch", "max_uses": 3, "max_content_tokens": 20000},
+    {"type": "code_execution_20260521", "name": "code_execution"},
+]
+# A server tool that runs long ends the request with `pause_turn`; the answer is then continued.
+MAX_CONTINUATIONS = 4
 
 
 class LLM(Protocol):
@@ -148,19 +181,33 @@ class ClaudeLLM:
         self.max_tokens = max_tokens
 
     async def think(self, system: list[dict], messages: list[dict]) -> tuple[Turn, Usage]:
-        # Streaming, so that a long answer with a large `max_tokens` doesn't hit the HTTP timeout.
-        async with self.client.beta.messages.stream(
-            model=self.model,
-            max_tokens=self.max_tokens,
-            system=system,
-            messages=messages,
-            output_config={"effort": self.effort, "format": TURN_FORMAT},
-            # If a safety classifier declines, retry server-side on a recommended model.
-            betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",
-        ) as stream:
-            response = await stream.get_final_message()
-        usage = _usage(response)
+        usage = Usage()
+        extra: dict = {}
+        for _ in range(MAX_CONTINUATIONS + 1):
+            # Streaming, so that a long answer with a large `max_tokens` doesn't hit the HTTP timeout.
+            async with self.client.beta.messages.stream(
+                model=self.model,
+                max_tokens=self.max_tokens,
+                system=system,
+                messages=messages,
+                tools=TOOLS,
+                output_config={"effort": self.effort, "format": TURN_FORMAT},
+                # If a safety classifier declines, retry server-side on a recommended model.
+                betas=["server-side-fallback-2026-07-01"],
+                fallbacks="default",
+                **extra,
+            ) as stream:
+                response = await stream.get_final_message()
+            usage += _usage(response)
+            if response.stop_reason != "pause_turn":
+                break
+            # Continue the same answer: what the model wrote so far goes back as it is, thinking
+            # included, and the code runs on in the same sandbox.
+            messages = [*messages, {"role": "assistant", "content": response.content}]
+            if getattr(response, "container", None):
+                extra = {"container": response.container.id}
+        else:
+            raise ThinkError("The answer was still unfinished after the server tools", usage)
         if response.stop_reason == "refusal":
             log.warning("Model refused: %s", response.stop_details)
             return SILENT, usage
