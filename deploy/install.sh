@@ -84,6 +84,7 @@ cat <<MSG
 Полезное:
   логи:            cd $APP_DIR && docker compose logs -f
   перезапуск:      cd $APP_DIR && docker compose restart
-  настройки:       nano $APP_DIR/.env, затем перезапуск
+  настройки:       nano $APP_DIR/.env, затем cd $APP_DIR && docker compose up -d --force-recreate bot
+                   (restart новые значения из .env не подхватывает)
   обновить бота:   запусти эту же команду установки ещё раз
 MSG
