@@ -1105,3 +1105,69 @@ async def test_me_shows_the_working_notes(make_core):
     bot, sent = quiet_bot(core)
     await bot._me(media_update(SimpleNamespace(reply_to_message=None)), None)
     assert "Мои рабочие заметки о тебе:\nПроект ai-reception: тест у Камала." in sent[-1].text
+
+
+# voice messages ------------------------------------------------------------------
+
+from agent.voice import Transcriber  # noqa: E402
+
+
+class FakeTranscriber:
+    def __init__(self, text="привет, это я", fails=False):
+        self.text, self.fails, self.heard = text, fails, []
+
+    async def transcribe(self, data):
+        self.heard.append(data)
+        if self.fails:
+            raise RuntimeError("no speech model")
+        return self.text
+
+
+def voice_update(seconds, chat=2, caption=None):
+    clip = TgFile(b"ogg-opus", size=10_000)
+    clip.duration = seconds
+    return media_update(SimpleNamespace(voice=clip, audio=None, video_note=None, caption=caption,
+                                        reply_to_message=None), chat=chat)
+
+
+async def test_voice_goes_to_the_model_as_a_labelled_transcript(make_core):
+    core = make_core(max_message_chars=10)  # a transcript is limited by the recording, not by characters
+    bot, sent = quiet_bot(core)
+    bot.transcriber = FakeTranscriber("привет, по ai-reception всё по плану")
+    await bot._voice(voice_update(65), None)
+    assert bot.transcriber.heard == [b"ogg-opus"]
+    assert "[голосовое, 1:05, расшифровка] привет, по ai-reception всё по плану" in core.llm.calls[-1][1][-1]["content"]
+    assert sent[-1].text == "ok"
+
+
+async def test_long_voice_is_turned_down_except_from_admins(make_core):
+    core = make_core(admin_user_ids={1}, voice_max_seconds=120)
+    bot, sent = quiet_bot(core)
+    bot.transcriber = FakeTranscriber()
+    await bot._voice(voice_update(185, chat=2), None)
+    assert sent[-1] == Reply("", notice=(
+        "Голосовые я слушаю до 2 мин 00 с, а это 3:05. Разбей на части или напиши текстом."
+    ))
+    assert bot.transcriber.heard == [] and core.llm.calls == []
+    await bot._voice(voice_update(185, chat=1), None)
+    assert len(core.llm.calls) == 1
+
+
+async def test_voice_without_recognition_or_with_a_failure_is_explained(make_core):
+    core = make_core()
+    bot, sent = quiet_bot(core)
+    await bot._voice(voice_update(5), None)
+    assert sent[-1].notice == "Голосовые я пока не слушаю, напиши, пожалуйста, текстом."
+    bot.transcriber = FakeTranscriber(fails=True)
+    await bot._voice(voice_update(5), None)
+    assert sent[-1].notice.startswith("Не получилось разобрать запись")
+    bot.transcriber = FakeTranscriber(text="")
+    await bot._voice(voice_update(5), None)
+    assert sent[-1].notice.startswith("Не расслышал") and core.llm.calls == []
+
+
+async def test_speech_model_is_unloaded_after_a_quiet_while(tmp_path):
+    transcriber = Transcriber("base", tmp_path, idle_seconds=0.01)
+    transcriber._model = object()  # as if a voice message had loaded it
+    await transcriber._unload_when_idle()
+    assert transcriber._model is None

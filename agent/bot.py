@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
 from collections import defaultdict
@@ -35,7 +36,7 @@ HELP = (
     "можно в одно касание. Можно и просто написать.\n\n"
     "Если долго не отвечаешь, я пишу реже, а потом замолкаю, пока не напишешь. Писать можно когда "
     "угодно и о чём угодно: каждая мелочь о тебе помогает подбирать задания точнее. Фото, "
-    "скриншоты и PDF тоже присылай, я их посмотрю.\n\n"
+    "скриншоты, PDF и голосовые тоже присылай.\n\n"
     "/me — что я о тебе помню: факты и рабочие заметки\n"
     "/forget N — забыть факт номер N\n"
     "/tasks — последние задания\n"
@@ -97,9 +98,11 @@ def _parse_usd(text: str) -> float | None:
 
 
 class TelegramBot:
-    def __init__(self, settings: Settings, core: Core):
+    def __init__(self, settings: Settings, core: Core, transcriber=None):
+        """`transcriber` turns voice messages into text (voice.py); without it the bot asks for text."""
         self.settings = settings
         self.core = core
+        self.transcriber = transcriber
         self.storage = core.storage
         self.app = Application.builder().token(settings.telegram_token).build()
         self.album_wait = ALBUM_WAIT_SECONDS
@@ -134,6 +137,7 @@ class TelegramBot:
         add(CommandHandler("limit", self._limit, filters=private))
         add(MessageHandler(private & filters.TEXT & ~filters.COMMAND, self._text))
         add(MessageHandler(private & (filters.PHOTO | filters.Document.ALL), self._media))
+        add(MessageHandler(private & (filters.VOICE | filters.AUDIO | filters.VIDEO_NOTE), self._voice))
         add(CallbackQueryHandler(self._button, pattern=rf"^{TASK_BUTTON}:"))
         self.app.add_error_handler(self._error)
 
@@ -231,6 +235,64 @@ class TelegramBot:
             await self.app.bot.send_chat_action(chat_id, ChatAction.TYPING)
         except TelegramError:
             pass  # only a hint for the person
+
+    @contextlib.asynccontextmanager
+    async def _typing_while(self, chat_id: int):
+        """Keep «печатает…» on while something slow runs: Telegram shows it for about 5 seconds."""
+        async def keep():
+            while True:
+                await self._typing(chat_id)
+                await asyncio.sleep(4.5)
+
+        task = asyncio.create_task(keep())
+        try:
+            yield
+        finally:
+            task.cancel()
+
+    async def _voice(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """A voice message, an audio file or a video note: recognized here, then it goes to the
+        model as text with a label, like anything the person types."""
+        if not await self._allowed(update):
+            return
+        message = update.effective_message
+        chat_id = update.effective_chat.id
+        media = message.voice or message.audio or message.video_note
+        kind = "голосовое" if message.voice else "кружок" if message.video_note else "аудио"
+        seconds = int(media.duration or 0)
+        if self.transcriber is None:
+            await self._send(chat_id, Reply("", notice="Голосовые я пока не слушаю, напиши, пожалуйста, текстом."))
+            return
+        limit = self.settings.voice_max_seconds
+        if seconds > limit and not self.settings.is_admin(chat_id):
+            await self._send(chat_id, Reply("", notice=(
+                f"Голосовые я слушаю до {limit // 60} мин {limit % 60:02d} с, а это {seconds // 60}:{seconds % 60:02d}. "
+                "Разбей на части или напиши текстом."
+            )))
+            return
+        if (media.file_size or 0) > TELEGRAM_DOWNLOAD_LIMIT:
+            await self._send(chat_id, Reply("", notice="Запись больше 20 МБ, а Telegram не даёт ботам скачивать такие."))
+            return
+        async with self._typing_while(chat_id):
+            try:
+                data = bytes(await (await media.get_file()).download_as_bytearray())
+                text = await self.transcriber.transcribe(data)
+            except Exception:
+                log.exception("Could not recognize a %s from %s", kind, chat_id)
+                text = None
+            if text is None:
+                await self._send(chat_id, Reply("", notice="Не получилось разобрать запись. Попробуй ещё раз или напиши текстом."))
+                return
+            if not text:
+                await self._send(chat_id, Reply("", notice="Не расслышал ни слова. Попробуй записать ещё раз."))
+                return
+            label = f"[{kind}, {seconds // 60}:{seconds % 60:02d}, расшифровка]"
+            caption = f"\n{message.caption}" if message.caption else ""
+            reply = await self.core.on_message(
+                chat_id, self._name(update), f"{label} {text}{caption}", self._username(update),
+                reply_to=self._quoted(message), transcript=True,
+            )
+        await self._answer(message, chat_id, reply)
 
     async def _media(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """A photo or a document. Photos of one album come as separate messages, so they are

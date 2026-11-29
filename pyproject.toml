@@ -12,6 +12,12 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-asyncio>=0.23"]
+# Voice messages: speech recognition on the bot's own CPU.
+voice = [
+    "faster-whisper>=1.2",
+    # The VPS CPU is plain x86-64 without SSE4 or AVX; NumPy 2.3+ wheels need x86-64-v2.
+    "numpy<2.3",
+]
 
 [tool.setuptools]
 packages = ["agent", "agent.roles"]
