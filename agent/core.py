@@ -93,6 +93,14 @@ Technical rules:
 - When you give a task, put it in new_task as well. When the person reports on a task, update it.
 - follow_ups are your own way to write first later, e.g. "check in 2 hours whether they started".
   Use them sparingly; the routine check-ins already exist.
+- Your working notes (in the context) are yours to keep: what you want in view in every
+  conversation, like their goals and where each stands, projects with the context they gave you,
+  plans and agreements. Add lines with notes_add as you learn things; when the notes need
+  reorganizing or something in them is outdated, send the whole new text in notes_rewrite. Keep
+  them within the size shown. One-line facts about the person go to new_facts instead.
+- Tools: web_fetch reads a web page when the person sends a link or you need a page a linked page
+  points to. code_execution runs Python for calculations, e.g. sums, dates, a budget or a plan with
+  numbers; the person doesn't see the code, only what you write in `message`.
 """
 
 REPLY_WHY = (
@@ -640,6 +648,23 @@ class Core:
             pooled=self.daily_budget(user.id) is None,
         )
 
+    def _apply_notes(self, user: User, turn: Turn) -> None:
+        """Rewrite the working notes, then add new lines, within NOTES_CHARS."""
+        notes = self.storage.get_user(user.id).notes
+        changed = False
+        if turn.notes_rewrite is not None:
+            notes, changed = turn.notes_rewrite.strip(), True
+        for line in (l.strip() for l in turn.notes_add):
+            if line:
+                notes, changed = (f"{notes}\n{line}" if notes else line), True
+        if not changed:
+            return
+        cap = self.settings.notes_chars
+        if len(notes) > cap:
+            log.warning("User %s: working notes cut to %s characters", user.id, cap)
+            notes = notes[:cap].rsplit("\n", 1)[0] if "\n" in notes[:cap] else notes[:cap]
+        self.storage.set_notes(user.id, notes)
+
     def _apply(self, user: User, turn: Turn) -> int | None:
         """Save what the model decided. Returns the id of the task the message gives, if any."""
         if turn.timezone:
@@ -652,6 +677,7 @@ class Core:
                 user = self.storage.get_user(user.id)
         for fact in turn.new_facts:
             self.storage.add_fact(user.id, fact.category, fact.text.strip())
+        self._apply_notes(user, turn)
         for update in turn.task_updates:
             self.storage.update_task(user.id, update.task_id, update.status, update.note)
         task_id = None
@@ -695,6 +721,9 @@ class Core:
             f"Now: {self._stamp(now, tz)}, their local time ({zone_label(tz, now)}"
             + (", assumed by default)." if user.tz is None else ")."),
             f"Person: {user.name or 'unknown name'}, with you since {self._stamp(user.created_at, tz)}.",
+            "",
+            f"Your working notes ({len(user.notes)} of {self.settings.notes_chars} characters):",
+            *(user.notes.splitlines() or ["- nothing yet"]),
             "",
             "Memory about the person:",
             *([f"- [{f.category}] {f.text}" for f in facts] or ["- nothing yet"]),

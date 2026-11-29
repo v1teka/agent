@@ -23,6 +23,8 @@ def turn(message="ok", **kw) -> Turn:
         task_updates=kw.get("task_updates", []),
         follow_ups=kw.get("follow_ups", []),
         timezone=kw.get("timezone"),
+        notes_add=kw.get("notes_add", []),
+        notes_rewrite=kw.get("notes_rewrite"),
     )
 
 
@@ -1007,3 +1009,99 @@ async def test_short_conversation_is_not_folded(make_core):
     core = make_core()
     await core.on_message(2, None, "привет")
     assert core.background == set() and not await core.compact(2) and core.llm.summaries == []
+
+
+# working notes and server tools ---------------------------------------------------
+
+from agent.llm import TOOLS, ClaudeLLM  # noqa: E402
+
+
+async def test_working_notes_are_kept_rewritten_and_shown(make_core, clock):
+    core = make_core(
+        turn("Понял.", notes_add=["Проект ai-reception: ИИ-администратор для барбершопов, тестирует Камал."]),
+        turn("Записал.", notes_add=["Цель на декабрь: три платящих барбершопа."]),
+        turn("Обновил.", notes_rewrite="Проект ai-reception: Камал тестирует. Цель: три барбершопа к январю."),
+        notes_chars=200,
+    )
+    await core.on_message(1, None, "У меня проект ai-reception...")
+    await core.on_message(1, None, "Цель — три барбершопа в декабре")
+    assert core.storage.get_user(1).notes.splitlines() == [
+        "Проект ai-reception: ИИ-администратор для барбершопов, тестирует Камал.",
+        "Цель на декабрь: три платящих барбершопа.",
+    ]
+    await core.on_message(1, None, "Сдвинулось на январь")
+    notes = core.storage.get_user(1).notes
+    assert notes == "Проект ai-reception: Камал тестирует. Цель: три барбершопа к январю."
+    await core.on_message(1, None, "что у нас с целями?")
+    context = core.llm.calls[-1][1][-1]["content"]
+    assert f"Your working notes ({len(notes)} of 200 characters):\n{notes}" in context
+
+
+async def test_working_notes_stay_within_their_size(make_core):
+    core = make_core(turn("ok", notes_add=["а" * 30, "б" * 30, "в" * 30]), notes_chars=70)
+    await core.on_message(1, None, "запомни")
+    assert core.storage.get_user(1).notes == "а" * 30 + "\n" + "б" * 30  # cut at a line, not mid-line
+
+
+def response(stop_reason, content, container=None):
+    usage = SimpleNamespace(input_tokens=100, output_tokens=10, cache_read_input_tokens=50, cache_creation_input_tokens=0)
+    return SimpleNamespace(stop_reason=stop_reason, content=content, usage=usage, stop_details=None,
+                           container=SimpleNamespace(id=container) if container else None)
+
+
+def claude_with(*responses):
+    """A ClaudeLLM whose API client answers with these responses, one per request."""
+    class Stream:
+        def __init__(self, r):
+            self.r = r
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def get_final_message(self):
+            return self.r
+
+    requests, queue = [], list(responses)
+
+    def stream(**kw):
+        requests.append(kw)
+        return Stream(queue.pop(0))
+
+    llm = ClaudeLLM.__new__(ClaudeLLM)
+    llm.client = SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(stream=stream)))
+    llm.model, llm.effort, llm.max_tokens = "claude-opus-5-5", "medium", 1000
+    return llm, requests
+
+
+async def test_answer_continues_after_a_server_tool_pause():
+    paused = [SimpleNamespace(type="server_tool_use", name="code_execution")]
+    llm, requests = claude_with(
+        response("pause_turn", paused, container="container-1"),
+        response("end_turn", [SimpleNamespace(type="text", text=turn("Итого 4 200 ₽").model_dump_json())]),
+    )
+    asked = [{"role": "user", "content": [{"type": "text", "text": "посчитай"}]}]
+    answer, usage = await llm.think([{"type": "text", "text": "system"}], asked)
+    assert answer.message == "Итого 4 200 ₽" and usage == Usage(200, 20, 100, 0)  # both requests counted
+    first, second = requests
+    assert first["tools"] == TOOLS and "container" not in first
+    assert second["messages"] == [*asked, {"role": "assistant", "content": paused}]
+    assert second["container"] == "container-1"  # the code runs on in the same sandbox
+
+
+async def test_endless_pauses_end_with_an_error_that_keeps_the_spend():
+    llm, _ = claude_with(*[response("pause_turn", []) for _ in range(5)])
+    with pytest.raises(ThinkError) as error:
+        await llm.think([], [{"role": "user", "content": [{"type": "text", "text": "?"}]}])
+    assert error.value.usage.input_tokens == 500
+
+
+async def test_me_shows_the_working_notes(make_core):
+    core = make_core()
+    core.storage.ensure_user(1, "Виктор", "mentor")
+    core.storage.set_notes(1, "Проект ai-reception: тест у Камала.")
+    bot, sent = quiet_bot(core)
+    await bot._me(media_update(SimpleNamespace(reply_to_message=None)), None)
+    assert "Мои рабочие заметки о тебе:\nПроект ai-reception: тест у Камала." in sent[-1].text

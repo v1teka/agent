@@ -118,6 +118,7 @@ MIGRATIONS = {
         # The model reads messages from this id on; what came before is in history_summary.
         "history_start": "INTEGER NOT NULL DEFAULT 0",
         "history_summary": "TEXT NOT NULL DEFAULT ''",
+        "notes": "TEXT NOT NULL DEFAULT ''",  # the model's working notes about the person
     },
     "usage": {
         # Counts against the shared GLOBAL_DAILY_BUDGET_USD. Spend under a personal limit doesn't.
@@ -140,6 +141,7 @@ class User:
     tz: str | None = None
     history_start: int = 0
     history_summary: str = ""
+    notes: str = ""
 
 
 @dataclass
@@ -248,6 +250,7 @@ class Storage:
             tz=row["tz"],
             history_start=row["history_start"],
             history_summary=row["history_summary"],
+            notes=row["notes"],
         )
 
     def ensure_user(
@@ -341,6 +344,10 @@ class Storage:
             "SELECT COALESCE(SUM(LENGTH(text)), 0) FROM messages WHERE user_id = ? AND id >= ?", (user_id, start_id)
         ).fetchone()
         return row[0]
+
+    def set_notes(self, user_id: int, notes: str) -> None:
+        self.db.execute("UPDATE users SET notes = ? WHERE id = ?", (notes, user_id))
+        self.db.commit()
 
     def set_history(self, user_id: int, start_id: int, summary: str) -> None:
         self.db.execute(

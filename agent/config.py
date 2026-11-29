@@ -49,6 +49,7 @@ class Settings:
     daily_message_budget: int = 4
     # Messages the model reads word for word, in characters; older ones are folded into notes.
     history_chars: int = 30000
+    notes_chars: int = 8000  # the model's working notes about a person
     tick_seconds: int = 60
     # Abuse protection. Admins are exempt from all limits.
     user_daily_budget_usd: float = 0.50
@@ -94,6 +95,7 @@ class Settings:
             quiet_end=_parse_time(env("QUIET_END", "08:00")),
             daily_message_budget=int(env("DAILY_MESSAGE_BUDGET", "4")),
             history_chars=int(env("HISTORY_CHARS", str(cls.history_chars))),
+            notes_chars=int(env("NOTES_CHARS", str(cls.notes_chars))),
             tick_seconds=int(env("TICK_SECONDS", "60")),
             user_daily_budget_usd=float(env("USER_DAILY_BUDGET_USD", "0.50")),
             global_daily_budget_usd=float(env("GLOBAL_DAILY_BUDGET_USD", "3.00")),
