@@ -126,6 +126,26 @@ LAST_CALL_NOTE = (
     "sentences: you won't write first for now so as not to intrude, and any message from them, "
     "about anything, brings you back. No guilt and no summary of what they missed."
 )
+# Prompt caching: a prefix the same as in the previous request is read from the cache at a twentieth
+# of the price. The marker goes at the end of what stays the same until the next request.
+CACHE = {"type": "ephemeral"}
+
+SUMMARY_SYSTEM = """\
+You keep the long-term memory of a mentor who talks with one person in Telegram. You get your earlier
+notes, if any, and the oldest part of the conversation, which is about to leave your view. Rewrite
+them into one set of notes you'll read before every future message. Keep what you need to go on
+helping this person: who they are, what matters to them, their goals and projects with the concrete
+context they gave you (names, numbers, decisions, dates), what you agreed on and promised, how their
+tasks went, open questions and threads to come back to, and how they like to be talked to. Keep
+everything from the earlier notes that is still true, drop what is resolved or outdated. Dense and
+concrete, no greetings or small talk, plain text without Markdown, in the person's language, at most
+800 words."""
+
+SUMMARY_INTRO = (
+    "(From the app: this conversation began earlier. Your notes about what came before the messages "
+    "below:)\n{notes}"
+)
+
 REPEAT_NOTE = (
     "\n\nCorrection from the app: your draft gives «{title}» again, and they didn't do it "
     "({times}, last given {when}). Write the message again with a task that is clearly smaller or "
@@ -213,6 +233,8 @@ class Core:
         self._locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.alerts: list[str] = []  # messages for admins, sent by the front-end
         self._global_alert_day: str | None = None
+        self.background: set[asyncio.Task] = set()  # conversations being folded into notes
+        self._compacting: set[int] = set()
 
     # entry points ----------------------------------------------------------
 
@@ -517,7 +539,8 @@ class Core:
 
     async def _turn(self, user: User, why: str, proactive: bool, can_react: bool = False) -> Reply | None:
         """`can_react`: the turn answers a message the person sent, so a reaction can go on it."""
-        system = self.role.persona + CORE_RULES
+        # The same for everyone and never changes: cached once for all conversations.
+        system = [{"type": "text", "text": self.role.persona + CORE_RULES, "cache_control": CACHE}]
         turn = await self._think(user, system, self._messages(user, why))
         if turn.new_task and (correction := self._repeat_correction(user, turn.new_task.title)):
             log.info("User %s: the model repeated a task they didn't do, asking again", user.id)
@@ -525,13 +548,69 @@ class Core:
         task_id = self._apply(user, turn)
         text = turn.message.strip()
         reaction = turn.reaction if can_react else None
-        if not text:
+        reply = None
+        if text:
+            self.storage.add_message(user.id, "bot", text, proactive=proactive)
+            reply = Reply(text, task_id, reaction)
+        elif reaction:
             # Nothing to say. A reaction alone closes a conversation without another message.
-            return Reply("", reaction=reaction) if reaction else None
-        self.storage.add_message(user.id, "bot", text, proactive=proactive)
-        return Reply(text, task_id, reaction)
+            reply = Reply("", reaction=reaction)
+        self._maybe_compact(user.id)
+        return reply
 
-    async def _think(self, user: User, system: str, messages: list[dict]) -> Turn:
+    # long conversations --------------------------------------------------------
+
+    def _maybe_compact(self, user_id: int) -> None:
+        """Fold the oldest messages into notes in the background once the conversation is longer
+        than HISTORY_CHARS. It waits for the person's lock, so it never runs inside a turn."""
+        user = self.storage.get_user(user_id)
+        if user is None or user_id in self._compacting:
+            return
+        if self.storage.history_chars(user_id, user.history_start) <= self.settings.history_chars:
+            return
+        self._compacting.add(user_id)
+        task = asyncio.create_task(self._compact_soon(user_id))
+        self.background.add(task)
+        task.add_done_callback(self.background.discard)
+
+    async def _compact_soon(self, user_id: int) -> None:
+        try:
+            await self.compact(user_id)
+        except Exception:
+            log.exception("User %s: could not fold the conversation into notes", user_id)
+        finally:
+            self._compacting.discard(user_id)
+
+    async def compact(self, user_id: int) -> bool:
+        """Keep the newer half of HISTORY_CHARS word for word and rewrite the rest, together with
+        the earlier notes, into new notes. The model then reads the notes first and the rest as
+        before, and the prompt stays the same between two compactions, so it keeps being cached."""
+        async with self._locks[user_id]:
+            user = self.storage.get_user(user_id)
+            history = self.storage.messages_from(user_id, user.history_start)
+            if sum(len(m.text) for m in history) <= self.settings.history_chars or len(history) < 2:
+                return False
+            cut, kept = len(history), 0
+            while cut > 1 and kept + len(history[cut - 1].text) <= self.settings.history_chars // 2:
+                cut -= 1
+                kept += len(history[cut].text)
+            cut = min(cut, len(history) - 1)  # the latest message always stays as it is
+            tz = self.tz(user)
+            transcript = "\n\n".join(
+                f"[{self._stamp(m.created_at, tz)}] {'Человек' if m.sender == 'user' else 'Ты'}: {m.text}"
+                for m in history[:cut]
+            )
+            earlier = f"Your earlier notes:\n{user.history_summary}\n\n" if user.history_summary else ""
+            prompt = f"{earlier}The oldest part of the conversation, to fold into the notes:\n\n{transcript}"
+            notes, usage = await self.llm.summarize(SUMMARY_SYSTEM, [{"role": "user", "content": prompt}])
+            self._record(user, usage)
+            if not notes.strip():
+                return False
+            self.storage.set_history(user_id, history[cut].id, notes.strip())
+            log.info("User %s: folded %s messages into notes", user_id, cut)
+            return True
+
+    async def _think(self, user: User, system: list[dict], messages: list[dict]) -> Turn:
         try:
             turn, usage = await self.llm.think(system, messages)
         except ThinkError as e:
@@ -644,12 +723,18 @@ class Core:
         return "\n".join(lines)
 
     def _messages(self, user: User, why: str) -> list[dict]:
-        """The conversation as content blocks: one text block per stored message, and the files
-        the person sent before their message's text while they are recent."""
-        history = self.storage.recent_messages(user.id, self.settings.history_limit)
+        """The conversation as content blocks: the notes about what came before, one text block
+        per stored message, and the files the person sent before their message's text while they
+        are recent. Everything up to the last stored message is what the next request repeats, so
+        the cache marker goes there; the context, new every time, comes after it."""
+        user = self.storage.get_user(user.id) or user  # the notes may have changed since the turn began
+        history = self.storage.messages_from(user.id, user.history_start)
         files = self.storage.live_attachments([m.id for m in history if m.sender == "user"], utcnow())
         tz = self.tz(user)
         messages: list[dict] = []
+        if user.history_summary:
+            notes = SUMMARY_INTRO.format(notes=user.history_summary)
+            messages.append({"role": "user", "content": [{"type": "text", "text": notes}]})
         for m in history:
             role = "user" if m.sender == "user" else "assistant"
             blocks = [file_block(a.kind, a.file_id, a.name) for a in files.get(m.id, [])]
@@ -658,11 +743,13 @@ class Core:
                 messages[-1]["content"].extend(blocks)
             else:
                 messages.append({"role": role, "content": blocks})
+        if messages and messages[0]["role"] != "user":
+            messages.insert(0, {"role": "user", "content": [{"type": "text", "text": "(conversation started)"}]})
+        if messages:
+            messages[-1]["content"][-1]["cache_control"] = CACHE
         context = {"type": "text", "text": self._context(user, why)}
         if messages and messages[-1]["role"] == "user":
-            messages[-1]["content"].insert(0, context)
+            messages[-1]["content"].append(context)
         else:
             messages.append({"role": "user", "content": [context]})
-        if messages[0]["role"] != "user":
-            messages.insert(0, {"role": "user", "content": [{"type": "text", "text": "(conversation started)"}]})
         return messages

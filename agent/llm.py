@@ -94,7 +94,11 @@ SILENT = Turn(
 
 
 class LLM(Protocol):
-    async def think(self, system: str, messages: list[dict]) -> tuple[Turn, Usage]: ...
+    async def think(self, system: list[dict], messages: list[dict]) -> tuple[Turn, Usage]: ...
+
+    async def summarize(self, system: str, messages: list[dict]) -> tuple[str, Usage]:
+        """A plain-text answer, for the app's own notes."""
+        ...
 
     async def upload(self, data: bytes, name: str, media_type: str, ttl_seconds: int) -> str:
         """Store a file for later requests; returns its id. It disappears on its own after `ttl_seconds`."""
@@ -111,6 +115,16 @@ class LLM(Protocol):
 # The answer must match `Turn`. The schema goes as `output_config.format`, and the answer is parsed
 # here, after the stream ends, so a broken answer still reports the tokens it cost.
 TURN_FORMAT = {"type": "json_schema", "schema": anthropic.transform_schema(Turn.model_json_schema())}
+
+
+def _usage(response) -> Usage:
+    u = response.usage
+    return Usage(
+        input_tokens=u.input_tokens or 0,
+        output_tokens=u.output_tokens or 0,
+        cache_read=u.cache_read_input_tokens or 0,
+        cache_write=u.cache_creation_input_tokens or 0,
+    )
 
 
 def parse_turn(content: list, stop_reason: str | None, usage: Usage) -> Turn:
@@ -133,7 +147,7 @@ class ClaudeLLM:
         self.effort = effort
         self.max_tokens = max_tokens
 
-    async def think(self, system: str, messages: list[dict]) -> tuple[Turn, Usage]:
+    async def think(self, system: list[dict], messages: list[dict]) -> tuple[Turn, Usage]:
         # Streaming, so that a long answer with a large `max_tokens` doesn't hit the HTTP timeout.
         async with self.client.beta.messages.stream(
             model=self.model,
@@ -146,17 +160,29 @@ class ClaudeLLM:
             fallbacks="default",
         ) as stream:
             response = await stream.get_final_message()
-        u = response.usage
-        usage = Usage(
-            input_tokens=u.input_tokens or 0,
-            output_tokens=u.output_tokens or 0,
-            cache_read=u.cache_read_input_tokens or 0,
-            cache_write=u.cache_creation_input_tokens or 0,
-        )
+        usage = _usage(response)
         if response.stop_reason == "refusal":
             log.warning("Model refused: %s", response.stop_details)
             return SILENT, usage
         return parse_turn(response.content, response.stop_reason, usage), usage
+
+    async def summarize(self, system: str, messages: list[dict]) -> tuple[str, Usage]:
+        async with self.client.beta.messages.stream(
+            model=self.model,
+            max_tokens=16000,
+            system=system,
+            messages=messages,
+            output_config={"effort": self.effort},
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+        ) as stream:
+            response = await stream.get_final_message()
+        usage = _usage(response)
+        if response.stop_reason == "refusal":
+            log.warning("Model refused to summarize: %s", response.stop_details)
+            return "", usage
+        texts = [b.text for b in response.content if getattr(b, "type", None) == "text"]
+        return (texts[-1] if texts else ""), usage
 
     async def upload(self, data: bytes, name: str, media_type: str, ttl_seconds: int) -> str:
         meta = await self.client.files.upload(file=(name, data, media_type), expires_in_seconds=ttl_seconds)

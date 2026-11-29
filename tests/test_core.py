@@ -50,6 +50,8 @@ class FakeLLM:
         self.deleted: list[str] = []
         self.file_tokens = 1500
         self.upload_fails = False
+        self.notes = "Заметки о раннем разговоре."  # what summarize() answers
+        self.summaries: list[tuple[str, list[dict]]] = []
 
     usage = Usage(input_tokens=5000, output_tokens=500)  # $0.02 + $0.01 at default prices
 
@@ -57,6 +59,10 @@ class FakeLLM:
         self.raw.append(messages)
         self.calls.append((system, [{**m, "content": flat(m["content"])} for m in messages]))
         return (self.turns.pop(0) if self.turns else self.default()), self.usage
+
+    async def summarize(self, system, messages):
+        self.summaries.append((system, messages))
+        return self.notes, self.usage
 
     async def upload(self, data, name, media_type, ttl_seconds):
         if self.upload_fails:
@@ -810,9 +816,9 @@ async def test_photo_and_pdf_reach_the_model_while_recent(make_core, clock):
     core = make_core(file_hours=2)
     await core.on_message(2, None, "что скажешь?", files=[JPG, PDF])
     content = core.llm.raw[-1][-1]["content"]
-    assert [b["type"] for b in content] == ["text", "image", "document", "text"]  # context, files, message
-    assert content[2] == {"type": "document", "source": {"type": "file", "file_id": "file-2"}, "title": "план.pdf"}
-    assert content[-1]["text"].endswith("[фото, PDF «план.pdf»] что скажешь?")
+    assert [b["type"] for b in content] == ["image", "document", "text", "text"]  # files, message, context
+    assert content[1] == {"type": "document", "source": {"type": "file", "file_id": "file-2"}, "title": "план.pdf"}
+    assert content[2]["text"].endswith("[фото, PDF «план.pdf»] что скажешь?")
     assert core.llm.uploads[0] == ("photo.jpg", "image/jpeg", 3 * 3600)  # outlives the 2 hours the model sees it
     clock.advance(hours=1)
     await core.on_message(2, None, "а ещё?")
@@ -910,7 +916,7 @@ async def test_album_goes_to_the_model_as_one_message(make_core):
     await bot._media(photo(b"two"), None)
     await asyncio.sleep(0.05)
     assert len(core.llm.calls) == 1 and len(core.llm.uploads) == 2
-    assert core.llm.calls[0][1][-1]["content"].endswith("[фото, фото] смотри")
+    assert "[фото, фото] смотри" in core.llm.calls[0][1][-1]["content"]
     assert sent[-1].text == "ok"
 
 
@@ -923,3 +929,81 @@ async def test_document_too_big_for_telegram_is_explained_without_the_model(make
     )), None)
     assert sent == [Reply("", notice="Файл «том.pdf» больше 20 МБ, а Telegram не даёт ботам скачивать такие.")]
     assert core.llm.calls == [] and core.llm.uploads == []
+
+
+# long conversations and the prompt cache -------------------------------------------
+
+def unmarked(messages, upto_marker=False):
+    """Messages without cache markers; with `upto_marker`, only up to the marked block."""
+    out = []
+    for m in messages:
+        blocks = []
+        for b in m["content"]:
+            blocks.append({k: v for k, v in b.items() if k != "cache_control"})
+            if upto_marker and "cache_control" in b:
+                out.append({**m, "content": blocks})
+                return out
+        out.append({**m, "content": blocks})
+    return out
+
+
+async def test_prompt_is_cached_up_to_the_last_stored_message(make_core, clock):
+    core = make_core()
+    await core.on_message(2, None, "привет")
+    clock.advance(minutes=1)
+    await core.on_message(2, None, "как дела?")
+    system = core.llm.calls[-1][0]
+    assert system[-1]["cache_control"] == {"type": "ephemeral"}  # the same for everyone
+    first, second = core.llm.raw
+    last = second[-1]["content"]
+    assert last[-1]["text"].startswith("<context>") and "cache_control" not in last[-1]
+    assert last[-2]["text"].endswith("как дела?") and last[-2]["cache_control"] == {"type": "ephemeral"}
+    assert sum("cache_control" in b for m in second for b in m["content"]) == 1
+    # What the first request cached is exactly the start of the second one: that's a cache hit.
+    cached = unmarked(first, upto_marker=True)
+    assert unmarked(second)[:len(cached)][:-1] == cached[:-1]
+    assert unmarked(second)[0]["content"][:len(cached[-1]["content"])] == cached[-1]["content"]
+
+
+async def test_long_conversation_is_folded_into_notes(make_core, clock):
+    core = make_core(history_chars=300)
+    for i in range(6):
+        clock.advance(minutes=5)
+        await core.on_message(2, "Маша", f"сообщение {i} " + "х" * 50)
+    assert len(core.background) == 1  # one folding at a time, in the background
+    await asyncio.gather(*core.background)
+    user = core.storage.get_user(2)
+    assert user.history_summary == "Заметки о раннем разговоре." and user.history_start > 1
+    system, request = core.llm.summaries[-1]
+    assert "long-term memory" in system and "сообщение 0" in request[0]["content"]
+    assert "Your earlier notes" not in request[0]["content"]
+    assert core.storage.usage_report()[0].turns == 7  # 6 turns and the notes, all counted
+    # The next turn starts with the notes, then the newer half word for word.
+    await core.on_message(2, "Маша", "а теперь?")
+    seen = core.llm.calls[-1][1]
+    assert seen[0]["content"].startswith("(From the app: this conversation began earlier.")
+    assert "Заметки о раннем разговоре." in seen[0]["content"]
+    words = "\n".join(m["content"] for m in seen)
+    assert "сообщение 0" not in words and "сообщение 4" in words and "сообщение 5" in words
+
+
+async def test_new_notes_are_written_over_the_earlier_ones(make_core, clock):
+    core = make_core(history_chars=300)
+    for i in range(6):
+        clock.advance(minutes=5)
+        await core.on_message(2, None, f"первое {i} " + "х" * 50)
+    await asyncio.gather(*core.background)
+    core.llm.notes = "Новые заметки."
+    for i in range(6):
+        clock.advance(minutes=5)
+        await core.on_message(2, None, f"второе {i} " + "х" * 50)
+    await asyncio.gather(*core.background)
+    request = core.llm.summaries[-1][1][0]["content"]
+    assert request.startswith("Your earlier notes:\nЗаметки о раннем разговоре.")
+    assert core.storage.get_user(2).history_summary == "Новые заметки."
+
+
+async def test_short_conversation_is_not_folded(make_core):
+    core = make_core()
+    await core.on_message(2, None, "привет")
+    assert core.background == set() and not await core.compact(2) and core.llm.summaries == []

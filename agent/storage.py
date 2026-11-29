@@ -115,6 +115,9 @@ MIGRATIONS = {
         "username": "TEXT",
         "blocked": "INTEGER NOT NULL DEFAULT 0",
         "tz": "TEXT",  # IANA time zone of the person; NULL means the bot's default
+        # The model reads messages from this id on; what came before is in history_summary.
+        "history_start": "INTEGER NOT NULL DEFAULT 0",
+        "history_summary": "TEXT NOT NULL DEFAULT ''",
     },
     "usage": {
         # Counts against the shared GLOBAL_DAILY_BUDGET_USD. Spend under a personal limit doesn't.
@@ -135,6 +138,8 @@ class User:
     username: str | None = None
     blocked: bool = False
     tz: str | None = None
+    history_start: int = 0
+    history_summary: str = ""
 
 
 @dataclass
@@ -241,6 +246,8 @@ class Storage:
             username=row["username"],
             blocked=bool(row["blocked"]),
             tz=row["tz"],
+            history_start=row["history_start"],
+            history_summary=row["history_summary"],
         )
 
     def ensure_user(
@@ -322,6 +329,24 @@ class Storage:
             "SELECT * FROM messages WHERE user_id = ? AND created_at >= ? ORDER BY id", (user_id, _iso(since))
         ).fetchall()
         return [self._message(r) for r in rows]
+
+    def messages_from(self, user_id: int, start_id: int) -> list[Message]:
+        rows = self.db.execute(
+            "SELECT * FROM messages WHERE user_id = ? AND id >= ? ORDER BY id", (user_id, start_id)
+        ).fetchall()
+        return [self._message(r) for r in rows]
+
+    def history_chars(self, user_id: int, start_id: int) -> int:
+        row = self.db.execute(
+            "SELECT COALESCE(SUM(LENGTH(text)), 0) FROM messages WHERE user_id = ? AND id >= ?", (user_id, start_id)
+        ).fetchone()
+        return row[0]
+
+    def set_history(self, user_id: int, start_id: int, summary: str) -> None:
+        self.db.execute(
+            "UPDATE users SET history_start = ?, history_summary = ? WHERE id = ?", (start_id, summary, user_id)
+        )
+        self.db.commit()
 
     @staticmethod
     def _message(r: sqlite3.Row) -> Message:
