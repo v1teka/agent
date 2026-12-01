@@ -57,6 +57,8 @@ class Settings:
     user_messages_per_minute: int = 5
     user_messages_per_day: int = 60
     max_message_chars: int = 2000
+    # Everything sent at once, e.g. a forwarded conversation, is answered together, up to this size.
+    max_batch_chars: int = 20000
     max_file_tokens: int = 50000  # one photo or PDF, as the model reads it
     # Photos and PDFs: how long the model sees the file itself; later only its label stays.
     file_hours: int = 2
@@ -106,6 +108,7 @@ class Settings:
             user_messages_per_minute=int(env("USER_MESSAGES_PER_MINUTE", "5")),
             user_messages_per_day=int(env("USER_MESSAGES_PER_DAY", "60")),
             max_message_chars=int(env("MAX_MESSAGE_CHARS", "2000")),
+            max_batch_chars=int(env("MAX_BATCH_CHARS", str(cls.max_batch_chars))),
             max_file_tokens=int(env("MAX_FILE_TOKENS", str(cls.max_file_tokens))),
             file_hours=int(env("FILE_HOURS", str(cls.file_hours))),
             voice_model=env("VOICE_MODEL", cls.voice_model),

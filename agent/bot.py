@@ -6,10 +6,15 @@ import asyncio
 import contextlib
 import logging
 import math
+import time
 from collections import defaultdict
+from dataclasses import replace
 from datetime import datetime, timedelta
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    InlineKeyboardButton, InlineKeyboardMarkup, MessageOrigin, MessageOriginChannel, MessageOriginChat,
+    MessageOriginHiddenUser, MessageOriginUser, Update,
+)
 from telegram.constants import ChatAction, ChatType
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
@@ -18,7 +23,7 @@ from telegram.ext import (
 
 from . import grants
 from .config import Settings
-from .core import BLOCKED, BUTTONS, Core, IncomingFile, Reply, can_press, file_kind
+from .core import BLOCKED, BUTTONS, Core, Forward, Incoming, IncomingFile, Reply, can_press, file_kind
 from .schedule import ACTIVE, COOLING, DORMANT, LAST_CALL, local_day_start, parse_timezone, zone_label
 from .storage import utcnow
 
@@ -26,8 +31,15 @@ log = logging.getLogger(__name__)
 
 TELEGRAM_LIMIT = 4000
 TELEGRAM_DOWNLOAD_LIMIT = 20 * 1024 * 1024  # the Bot API won't give a bot bigger files
-# Photos sent together come as separate messages; wait this long for the rest of the album.
-ALBUM_WAIT_SECONDS = 1.5
+# Messages that come together get one answer: a forwarded conversation, an album (its photos come
+# as separate messages), a thought sent in pieces. The bot answers once the person has been quiet
+# this long...
+QUIET_SECONDS = 2.0
+# ...or this long while all they sent is forwarded messages: a question about them often follows.
+FORWARD_QUIET_SECONDS = 10.0
+# Messages that keep coming don't hold the answer back longer than this.
+MAX_WAIT_SECONDS = 30.0
+SORRY = "Что-то пошло не так, попробуй ещё раз чуть позже."
 
 HELP = (
     "Я пишу первым: утром даю задание на день, вечером спрашиваю, как прошло, если задание ещё "
@@ -97,6 +109,43 @@ def _parse_usd(text: str) -> float | None:
     return value if math.isfinite(value) and value > 0 else None
 
 
+def _forwarded(update: Update) -> bool:
+    return update.effective_message.forward_origin is not None
+
+
+def _forward(origin: MessageOrigin | None, chat_id: int) -> Forward | None:
+    """Who wrote a forwarded message and when, as the person would name them."""
+    if origin is None:
+        return None
+    if isinstance(origin, MessageOriginUser):
+        user = origin.sender_user
+        return Forward(user.full_name, origin.date, own=user.id == chat_id)
+    if isinstance(origin, MessageOriginHiddenUser):  # they hide their account, not their name
+        return Forward(origin.sender_user_name, origin.date)
+    if isinstance(origin, MessageOriginChannel):
+        return Forward(f"канал «{origin.chat.title}»", origin.date)
+    if isinstance(origin, MessageOriginChat):
+        chat = origin.sender_chat
+        return Forward(f"{'канал' if chat.type == ChatType.CHANNEL else 'группа'} «{chat.title}»", origin.date)
+    return Forward("неизвестный отправитель", origin.date)
+
+
+def _join_albums(read: list[tuple[str | None, Incoming]]) -> list[Incoming]:
+    """Messages with the album each came in, if any. The photos of an album come as separate
+    messages; for the model they are one, with all the files and captions."""
+    messages: list[Incoming] = []
+    previous = None
+    for album, message in read:
+        if album and album == previous:
+            last = messages[-1]
+            text = "\n".join(t for t in (last.text, message.text) if t)
+            messages[-1] = replace(last, text=text, files=[*last.files, *message.files])
+        else:
+            messages.append(message)
+        previous = album
+    return messages
+
+
 class TelegramBot:
     def __init__(self, settings: Settings, core: Core, transcriber=None):
         """`transcriber` turns voice messages into text (voice.py); without it the bot asks for text."""
@@ -104,10 +153,13 @@ class TelegramBot:
         self.core = core
         self.transcriber = transcriber
         self.storage = core.storage
-        self.app = Application.builder().token(settings.telegram_token).build()
-        self.album_wait = ALBUM_WAIT_SECONDS
-        self._albums: dict[tuple[int, str], list[Update]] = {}
-        self._tasks: set[asyncio.Task] = set()  # albums waiting for their last photo
+        self.app = Application.builder().token(settings.telegram_token).post_stop(self._finish_reading).build()
+        self.quiet = QUIET_SECONDS
+        self.forward_quiet = FORWARD_QUIET_SECONDS
+        self.max_wait = MAX_WAIT_SECONDS
+        self._inbox: dict[int, list[Update]] = {}  # messages not answered yet, by chat
+        self._arrived: dict[int, float] = {}  # when the chat's latest message came, monotonic time
+        self._readers: dict[int, asyncio.Task] = {}  # one per chat that has messages to answer
         self._register()
 
     def run(self) -> None:
@@ -135,9 +187,11 @@ class TelegramBot:
         add(CommandHandler("block", self._block, filters=private))
         add(CommandHandler("unblock", self._unblock, filters=private))
         add(CommandHandler("limit", self._limit, filters=private))
-        add(MessageHandler(private & filters.TEXT & ~filters.COMMAND, self._text))
-        add(MessageHandler(private & (filters.PHOTO | filters.Document.ALL), self._media))
-        add(MessageHandler(private & (filters.VOICE | filters.AUDIO | filters.VIDEO_NOTE), self._voice))
+        readable = (
+            (filters.TEXT & ~filters.COMMAND) | filters.PHOTO | filters.Document.ALL
+            | filters.VOICE | filters.AUDIO | filters.VIDEO_NOTE
+        )
+        add(MessageHandler(private & readable, self._incoming))
         add(CallbackQueryHandler(self._button, pattern=rf"^{TASK_BUTTON}:"))
         self.app.add_error_handler(self._error)
 
@@ -204,16 +258,151 @@ class TelegramBot:
         if await self._allowed(update):
             await update.effective_message.reply_text(HELP + (ADMIN_HELP if await self._admin(update) else ""))
 
-    async def _text(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not await self._allowed(update):
-            return
+    # incoming messages -------------------------------------------------------
+
+    async def _incoming(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """A message to answer: text, a photo, a document or a voice message, the person's own or
+        forwarded. It waits in the chat's inbox for the messages that come with it."""
         chat_id = update.effective_chat.id
-        await context.bot.send_chat_action(chat_id, ChatAction.TYPING)
+        self._inbox.setdefault(chat_id, []).append(update)
+        self._arrived[chat_id] = time.monotonic()
+        if chat_id not in self._readers:
+            self._readers[chat_id] = asyncio.create_task(self._read(chat_id))
+
+    async def _finish_reading(self, app: Application) -> None:
+        """When the bot stops, e.g. for an update, it first answers the messages it has got."""
+        while self._readers:
+            await asyncio.gather(*self._readers.values(), return_exceptions=True)
+
+    async def _read(self, chat_id: int) -> None:
+        """Answer the chat's inbox until it's empty. Messages that come while the bot is answering
+        wait and get the next answer, all of them together."""
+        try:
+            while self._inbox.get(chat_id):
+                try:
+                    async with self._typing_while(chat_id):
+                        await self._answer_inbox(chat_id)
+                except Exception:
+                    log.exception("Could not answer messages from %s", chat_id)
+                    await self._sorry(chat_id)
+        finally:
+            # Right after the inbox turned out empty, with no await in between: a message that
+            # comes later starts a new reader.
+            self._readers.pop(chat_id, None)
+            self._arrived.pop(chat_id, None)
+
+    async def _answer_inbox(self, chat_id: int) -> None:
+        """Read what the person sent, and what comes while reading it, then answer it all at once."""
+        deadline = time.monotonic() + self.max_wait
+        updates: list[Update] = []
+        read: list[tuple[str | None, Incoming]] = []  # each message with its album, if any
+        problems: list[str] = []
+        while self._inbox.get(chat_id):
+            await self._settle(chat_id, deadline, own_words=not all(map(_forwarded, updates)))
+            new = self._inbox.pop(chat_id)
+            if not updates and not await self._allowed(new[0]):
+                return
+            updates += new
+            for update in new:  # downloads and voice messages take a while
+                if message := await self._unpack(update, problems):
+                    read.append((update.effective_message.media_group_id, message))
+        if problems:
+            await self._send(chat_id, Reply("", notice="\n".join(dict.fromkeys(problems))))
+        messages = _join_albums(read)
+        if not messages:
+            return
+        if len(updates) > 1:
+            log.info("Answering %s messages from %s at once", len(updates), chat_id)
+        last = updates[-1]
+        reply = await self.core.on_messages(chat_id, self._name(last), messages, self._username(last))
+        # A reaction goes on the person's own words rather than on someone's forwarded message.
+        own = next((u for u in reversed(updates) if not _forwarded(u)), last)
+        await self._answer(own.effective_message, chat_id, reply)
+
+    async def _settle(self, chat_id: int, deadline: float, own_words: bool) -> None:
+        """Wait until the person stops sending for a moment. While all they sent is forwarded
+        messages, wait longer for their own words about them."""
+        while True:
+            forwards_only = not own_words and all(map(_forwarded, self._inbox[chat_id]))
+            quiet = self.forward_quiet if forwards_only else self.quiet
+            left = min(self._arrived[chat_id] + quiet, deadline) - time.monotonic()
+            if left <= 0:
+                return
+            await asyncio.sleep(left)
+
+    async def _unpack(self, update: Update, problems: list[str]) -> Incoming | None:
+        """What the model reads from one message: its text, a photo or a PDF, a voice message as
+        text. None if there's nothing to read; `problems` then tells the person why."""
         message = update.effective_message
-        reply = await self.core.on_message(
-            chat_id, self._name(update), message.text, self._username(update), reply_to=self._quoted(message)
-        )
-        await self._answer(message, chat_id, reply)
+        chat_id = update.effective_chat.id
+        forward = _forward(message.forward_origin, chat_id)
+        reply_to = self._quoted(message)
+        if message.voice or message.audio or message.video_note:
+            text = await self._hear(message, chat_id, problems)
+            return Incoming(text, reply_to=reply_to, forward=forward, transcript=True) if text else None
+        if message.photo or message.document:
+            file = await self._download(message, problems)
+            if file is None and not message.caption:
+                return None
+            return Incoming(message.caption or "", [file] if file else [], reply_to, forward)
+        return Incoming(message.text or "", reply_to=reply_to, forward=forward)
+
+    async def _hear(self, message, chat_id: int, problems: list[str]) -> str | None:
+        """A voice message, an audio file or a video note, recognized here: the model gets it as
+        text with a label, like anything the person types."""
+        media = message.voice or message.audio or message.video_note
+        kind = "голосовое" if message.voice else "кружок" if message.video_note else "аудио"
+        seconds = int(media.duration or 0)
+        if self.transcriber is None:
+            problems.append("Голосовые я пока не слушаю, напиши, пожалуйста, текстом.")
+            return None
+        limit = self.settings.voice_max_seconds
+        if seconds > limit and not self.settings.is_admin(chat_id):
+            problems.append(
+                f"Голосовые я слушаю до {limit // 60} мин {limit % 60:02d} с, а это {seconds // 60}:{seconds % 60:02d}. "
+                "Разбей на части или напиши текстом."
+            )
+            return None
+        if (media.file_size or 0) > TELEGRAM_DOWNLOAD_LIMIT:
+            problems.append("Запись больше 20 МБ, а Telegram не даёт ботам скачивать такие.")
+            return None
+        try:
+            data = bytes(await (await media.get_file()).download_as_bytearray())
+            text = await self.transcriber.transcribe(data)
+        except Exception:
+            log.exception("Could not recognize a %s from %s", kind, chat_id)
+            text = None
+        if text is None:
+            problems.append("Не получилось разобрать запись. Попробуй ещё раз или напиши текстом.")
+            return None
+        if not text:
+            problems.append("Не расслышал ни слова. Попробуй записать ещё раз.")
+            return None
+        caption = f"\n{message.caption}" if message.caption else ""
+        return f"[{kind}, {seconds // 60}:{seconds % 60:02d}, расшифровка] {text}{caption}"
+
+    async def _download(self, message, problems: list[str]) -> IncomingFile | None:
+        """The photo or the document of a message. None if Telegram doesn't give it, with the
+        reason in `problems`: the rest of what the person sent is still answered."""
+        if message.photo:
+            source, media_type, name = message.photo[-1], "image/jpeg", ""
+        else:
+            document = message.document
+            source, media_type, name = document, document.mime_type or "", document.file_name or ""
+        named = f" «{name}»" if name else ""
+        if (source.file_size or 0) > TELEGRAM_DOWNLOAD_LIMIT:
+            problems.append(f"Файл{named} больше 20 МБ, а Telegram не даёт ботам скачивать такие.")
+            return None
+        if file_kind(media_type) is None:
+            return IncomingFile(b"", media_type, name)  # not downloaded: the core explains
+        try:
+            data = await (await source.get_file()).download_as_bytearray()
+        except TelegramError:
+            log.warning("Could not download a %s from Telegram", media_type, exc_info=True)
+            what = f"файл{named}" if name else "фото" if message.photo else "файл"
+            problems.append(f"Не получилось скачать {what} из Telegram. Попробуй прислать ещё раз.")
+            return None
+        return IncomingFile(bytes(data), media_type, name)
 
     @staticmethod
     def _quoted(message) -> str | None:
@@ -229,6 +418,12 @@ class TelegramBot:
                 log.warning("Could not react to a message from %s", chat_id, exc_info=True)
         await self._send(chat_id, reply)
         await self._flush_alerts()
+
+    async def _sorry(self, chat_id: int) -> None:
+        try:
+            await self._send(chat_id, Reply(SORRY))
+        except Exception:
+            log.warning("Could not tell %s that something went wrong", chat_id, exc_info=True)
 
     async def _typing(self, chat_id: int) -> None:
         try:
@@ -250,111 +445,7 @@ class TelegramBot:
         finally:
             task.cancel()
 
-    async def _voice(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        """A voice message, an audio file or a video note: recognized here, then it goes to the
-        model as text with a label, like anything the person types."""
-        if not await self._allowed(update):
-            return
-        message = update.effective_message
-        chat_id = update.effective_chat.id
-        media = message.voice or message.audio or message.video_note
-        kind = "голосовое" if message.voice else "кружок" if message.video_note else "аудио"
-        seconds = int(media.duration or 0)
-        if self.transcriber is None:
-            await self._send(chat_id, Reply("", notice="Голосовые я пока не слушаю, напиши, пожалуйста, текстом."))
-            return
-        limit = self.settings.voice_max_seconds
-        if seconds > limit and not self.settings.is_admin(chat_id):
-            await self._send(chat_id, Reply("", notice=(
-                f"Голосовые я слушаю до {limit // 60} мин {limit % 60:02d} с, а это {seconds // 60}:{seconds % 60:02d}. "
-                "Разбей на части или напиши текстом."
-            )))
-            return
-        if (media.file_size or 0) > TELEGRAM_DOWNLOAD_LIMIT:
-            await self._send(chat_id, Reply("", notice="Запись больше 20 МБ, а Telegram не даёт ботам скачивать такие."))
-            return
-        async with self._typing_while(chat_id):
-            try:
-                data = bytes(await (await media.get_file()).download_as_bytearray())
-                text = await self.transcriber.transcribe(data)
-            except Exception:
-                log.exception("Could not recognize a %s from %s", kind, chat_id)
-                text = None
-            if text is None:
-                await self._send(chat_id, Reply("", notice="Не получилось разобрать запись. Попробуй ещё раз или напиши текстом."))
-                return
-            if not text:
-                await self._send(chat_id, Reply("", notice="Не расслышал ни слова. Попробуй записать ещё раз."))
-                return
-            label = f"[{kind}, {seconds // 60}:{seconds % 60:02d}, расшифровка]"
-            caption = f"\n{message.caption}" if message.caption else ""
-            reply = await self.core.on_message(
-                chat_id, self._name(update), f"{label} {text}{caption}", self._username(update),
-                reply_to=self._quoted(message), transcript=True,
-            )
-        await self._answer(message, chat_id, reply)
-
-    async def _media(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        """A photo or a document. Photos of one album come as separate messages, so they are
-        collected for a moment and go to the model together."""
-        if not await self._allowed(update):
-            return
-        group = update.effective_message.media_group_id
-        if not group:
-            await self._files([update])
-            return
-        key = (update.effective_chat.id, group)
-        self._albums.setdefault(key, []).append(update)
-        if len(self._albums[key]) == 1:
-            task = asyncio.create_task(self._album_later(key))
-            self._tasks.add(task)
-            task.add_done_callback(self._tasks.discard)
-
-    async def _album_later(self, key: tuple[int, str]) -> None:
-        await asyncio.sleep(self.album_wait)
-        updates = self._albums.pop(key, [])
-        try:
-            await self._files(updates)
-        except Exception:
-            log.exception("Album from %s failed", key[0])
-            try:
-                await self.app.bot.send_message(key[0], "Что-то пошло не так, попробуй ещё раз чуть позже.")
-            except TelegramError:
-                pass
-
-    async def _files(self, updates: list[Update]) -> None:
-        first = updates[0]
-        chat_id = first.effective_chat.id
-        await self._typing(chat_id)
-        files, captions, problems = [], [], []
-        for u in updates:
-            m = u.effective_message
-            if m.caption:
-                captions.append(m.caption)
-            if m.photo:
-                source, media_type, name = m.photo[-1], "image/jpeg", ""
-            elif m.document:
-                source, media_type, name = m.document, m.document.mime_type or "", m.document.file_name or ""
-            else:
-                continue
-            if (source.file_size or 0) > TELEGRAM_DOWNLOAD_LIMIT:
-                named = f" «{name}»" if name else ""
-                problems.append(f"Файл{named} больше 20 МБ, а Telegram не даёт ботам скачивать такие.")
-                continue
-            if file_kind(media_type) is None:
-                files.append(IncomingFile(b"", media_type, name))  # not downloaded: the core explains
-                continue
-            tg_file = await source.get_file()
-            files.append(IncomingFile(bytes(await tg_file.download_as_bytearray()), media_type, name))
-        if problems:
-            await self._send(chat_id, Reply("", notice="\n".join(problems)))
-        if not files and not captions:
-            return
-        reply = await self.core.on_message(
-            chat_id, self._name(first), "\n".join(captions), self._username(first),
-            reply_to=self._quoted(first.effective_message), files=files,
-        )
-        await self._answer(first.effective_message, chat_id, reply)
+    # buttons and commands ----------------------------------------------------
 
     async def _button(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
@@ -645,6 +736,8 @@ class TelegramBot:
 
     async def _tick(self, context: ContextTypes.DEFAULT_TYPE) -> None:
         for checkin in self.storage.due_checkins(utcnow()):
+            if checkin.user_id in self._readers:
+                continue  # the person is writing: answer them first, the check-in waits for a later tick
             try:
                 reply = await self.core.fire(checkin)
                 await self._send(checkin.user_id, reply)
@@ -655,4 +748,4 @@ class TelegramBot:
     async def _error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         log.exception("Handler error", exc_info=context.error)
         if isinstance(update, Update) and update.effective_message:
-            await update.effective_message.reply_text("Что-то пошло не так, попробуй ещё раз чуть позже.")
+            await update.effective_message.reply_text(SORRY)

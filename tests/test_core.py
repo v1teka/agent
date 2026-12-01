@@ -54,12 +54,15 @@ class FakeLLM:
         self.upload_fails = False
         self.notes = "Заметки о раннем разговоре."  # what summarize() answers
         self.summaries: list[tuple[str, list[dict]]] = []
+        self.hold = None  # an asyncio.Event: think() waits for it, as if the model took a while
 
     usage = Usage(input_tokens=5000, output_tokens=500)  # $0.02 + $0.01 at default prices
 
     async def think(self, system, messages):
         self.raw.append(messages)
         self.calls.append((system, [{**m, "content": flat(m["content"])} for m in messages]))
+        if self.hold:
+            await self.hold.wait()
         return (self.turns.pop(0) if self.turns else self.default()), self.usage
 
     async def summarize(self, system, messages):
@@ -662,31 +665,10 @@ def test_reactions_are_ones_telegram_accepts():
 @pytest.mark.parametrize("fails", [False, True])
 async def test_telegram_puts_the_reaction_on_their_message(make_core, fails):
     core = make_core(turn("", reaction="❤"), admin_user_ids={1})
-    bot = TelegramBot(core.settings, core)
-
-    class Message:
-        text = "Спокойной ночи"
-        reply_to_message = None
-
-        def __init__(self):
-            self.reactions = []
-
-        async def set_reaction(self, emoji):
-            if fails:
-                raise BadRequest("Reaction_invalid")
-            self.reactions.append(emoji)
-
-    async def nothing(*args, **kwargs):
-        pass
-
-    message = Message()
-    update = SimpleNamespace(
-        effective_chat=SimpleNamespace(id=1, type="private", username=None),
-        effective_message=message,
-        effective_user=SimpleNamespace(first_name="Виктор", username=None),
-    )
-    # No text to send: a network call to Telegram would fail the test.
-    await bot._text(update, SimpleNamespace(bot=SimpleNamespace(send_chat_action=nothing)))
+    bot, sent = quiet_bot(core)
+    message = TgMessage("Спокойной ночи", reaction_fails=fails)
+    await bot._incoming(tg_update(message), None)
+    await settled(bot)
     assert message.reactions == ([] if fails else ["❤"])
 
 
@@ -870,12 +852,36 @@ def test_answer_is_parsed_after_the_stream_even_after_a_fallback():
     assert TURN_FORMAT["schema"]["additionalProperties"] is False
 
 
-def media_update(message, chat=1):
+def tg_update(message, chat=1):
     return SimpleNamespace(
         effective_chat=SimpleNamespace(id=chat, type="private", username=None),
         effective_message=message,
         effective_user=SimpleNamespace(first_name="Виктор", username=None),
     )
+
+
+class TgMessage:
+    """A Telegram message with what the bot reads in it."""
+
+    def __init__(self, text=None, *, forward_origin=None, caption=None, photo=None, document=None, voice=None,
+                 audio=None, video_note=None, media_group_id=None, reply_to_message=None, reaction_fails=False):
+        self.text, self.forward_origin, self.caption = text, forward_origin, caption
+        self.photo, self.document, self.voice, self.audio, self.video_note = photo, document, voice, audio, video_note
+        self.media_group_id, self.reply_to_message = media_group_id, reply_to_message
+        self.reaction_fails, self.reactions, self.replies = reaction_fails, [], []
+
+    async def set_reaction(self, emoji):
+        if self.reaction_fails:
+            raise BadRequest("Reaction_invalid")
+        self.reactions.append(emoji)
+
+    async def reply_text(self, text):
+        self.replies.append(text)
+
+
+async def settled(bot):
+    """Wait until the bot has answered everything it got, as it does before it stops."""
+    await bot._finish_reading(bot.app)
 
 
 class TgFile:
@@ -889,9 +895,10 @@ class TgFile:
         return bytearray(self.data)
 
 
-def quiet_bot(core):
+def quiet_bot(core, quiet=0.01, forward_quiet=0.01):
+    """A bot that waits only a moment for more messages and keeps what it sends in `sent`."""
     bot = TelegramBot(core.settings, core)
-    bot.album_wait = 0.01
+    bot.quiet, bot.forward_quiet = quiet, forward_quiet
     sent = []
 
     async def send(chat_id, reply):
@@ -909,14 +916,11 @@ async def test_album_goes_to_the_model_as_one_message(make_core):
     bot, sent = quiet_bot(core)
 
     def photo(data, caption=None):
-        return media_update(SimpleNamespace(
-            photo=[TgFile(b"thumb"), TgFile(data)], document=None, caption=caption,
-            media_group_id="album-1", reply_to_message=None,
-        ))
+        return tg_update(TgMessage(photo=[TgFile(b"thumb"), TgFile(data)], caption=caption, media_group_id="album-1"))
 
-    await bot._media(photo(b"one", caption="смотри"), None)
-    await bot._media(photo(b"two"), None)
-    await asyncio.sleep(0.05)
+    await bot._incoming(photo(b"one", caption="смотри"), None)
+    await bot._incoming(photo(b"two"), None)
+    await settled(bot)
     assert len(core.llm.calls) == 1 and len(core.llm.uploads) == 2
     assert "[фото, фото] смотри" in core.llm.calls[0][1][-1]["content"]
     assert sent[-1].text == "ok"
@@ -926,9 +930,8 @@ async def test_document_too_big_for_telegram_is_explained_without_the_model(make
     core = make_core()
     bot, sent = quiet_bot(core)
     doc = SimpleNamespace(mime_type="application/pdf", file_name="том.pdf", file_size=30 * 1024 * 1024)
-    await bot._media(media_update(SimpleNamespace(
-        photo=None, document=doc, caption=None, media_group_id=None, reply_to_message=None,
-    )), None)
+    await bot._incoming(tg_update(TgMessage(document=doc)), None)
+    await settled(bot)
     assert sent == [Reply("", notice="Файл «том.pdf» больше 20 МБ, а Telegram не даёт ботам скачивать такие.")]
     assert core.llm.calls == [] and core.llm.uploads == []
 
@@ -1103,7 +1106,7 @@ async def test_me_shows_the_working_notes(make_core):
     core.storage.ensure_user(1, "Виктор", "mentor")
     core.storage.set_notes(1, "Проект ai-reception: тест у Камала.")
     bot, sent = quiet_bot(core)
-    await bot._me(media_update(SimpleNamespace(reply_to_message=None)), None)
+    await bot._me(tg_update(TgMessage()), None)
     assert "Мои рабочие заметки о тебе:\nПроект ai-reception: тест у Камала." in sent[-1].text
 
 
@@ -1123,18 +1126,22 @@ class FakeTranscriber:
         return self.text
 
 
-def voice_update(seconds, chat=2, caption=None):
+def voice_update(seconds, chat=2, caption=None, forward_origin=None):
     clip = TgFile(b"ogg-opus", size=10_000)
     clip.duration = seconds
-    return media_update(SimpleNamespace(voice=clip, audio=None, video_note=None, caption=caption,
-                                        reply_to_message=None), chat=chat)
+    return tg_update(TgMessage(voice=clip, caption=caption, forward_origin=forward_origin), chat=chat)
+
+
+async def hear(bot, update):
+    await bot._incoming(update, None)
+    await settled(bot)
 
 
 async def test_voice_goes_to_the_model_as_a_labelled_transcript(make_core):
     core = make_core(max_message_chars=10)  # a transcript is limited by the recording, not by characters
     bot, sent = quiet_bot(core)
     bot.transcriber = FakeTranscriber("привет, по ai-reception всё по плану")
-    await bot._voice(voice_update(65), None)
+    await hear(bot, voice_update(65))
     assert bot.transcriber.heard == [b"ogg-opus"]
     assert "[голосовое, 1:05, расшифровка] привет, по ai-reception всё по плану" in core.llm.calls[-1][1][-1]["content"]
     assert sent[-1].text == "ok"
@@ -1144,25 +1151,25 @@ async def test_long_voice_is_turned_down_except_from_admins(make_core):
     core = make_core(admin_user_ids={1}, voice_max_seconds=120)
     bot, sent = quiet_bot(core)
     bot.transcriber = FakeTranscriber()
-    await bot._voice(voice_update(185, chat=2), None)
+    await hear(bot, voice_update(185, chat=2))
     assert sent[-1] == Reply("", notice=(
         "Голосовые я слушаю до 2 мин 00 с, а это 3:05. Разбей на части или напиши текстом."
     ))
     assert bot.transcriber.heard == [] and core.llm.calls == []
-    await bot._voice(voice_update(185, chat=1), None)
+    await hear(bot, voice_update(185, chat=1))
     assert len(core.llm.calls) == 1
 
 
 async def test_voice_without_recognition_or_with_a_failure_is_explained(make_core):
     core = make_core()
     bot, sent = quiet_bot(core)
-    await bot._voice(voice_update(5), None)
+    await hear(bot, voice_update(5))
     assert sent[-1].notice == "Голосовые я пока не слушаю, напиши, пожалуйста, текстом."
     bot.transcriber = FakeTranscriber(fails=True)
-    await bot._voice(voice_update(5), None)
+    await hear(bot, voice_update(5))
     assert sent[-1].notice.startswith("Не получилось разобрать запись")
     bot.transcriber = FakeTranscriber(text="")
-    await bot._voice(voice_update(5), None)
+    await hear(bot, voice_update(5))
     assert sent[-1].notice.startswith("Не расслышал") and core.llm.calls == []
 
 
@@ -1171,3 +1178,262 @@ async def test_speech_model_is_unloaded_after_a_quiet_while(tmp_path):
     transcriber._model = object()  # as if a voice message had loaded it
     await transcriber._unload_when_idle()
     assert transcriber._model is None
+
+
+# messages sent together: a forwarded conversation, a thought in pieces ---------------------
+
+from telegram import Chat, MessageOriginChannel, MessageOriginChat, MessageOriginHiddenUser, MessageOriginUser, User  # noqa: E402
+from telegram.error import NetworkError  # noqa: E402
+
+from agent.bot import SORRY, _forward  # noqa: E402
+from agent.core import Forward, Incoming  # noqa: E402
+
+MASHA_AT = datetime(2026, 11, 1, 11, 5, tzinfo=timezone.utc)  # Вс 01.11 14:05 MSK, the day before the clock
+MASHA = User(7, "Маша", False, last_name="Петрова")
+ME = User(1, "Виктор", False)
+
+
+def said_by(user, minutes=0):
+    return MessageOriginUser(MASHA_AT + timedelta(minutes=minutes), user)
+
+
+def text_update(text, forward_origin=None, chat=1):
+    return tg_update(TgMessage(text, forward_origin=forward_origin), chat=chat)
+
+
+async def eventually(check, seconds=2.0):
+    """Wait until `check()` is true; the test fails if it never is."""
+    async def poll():
+        while not check():
+            await asyncio.sleep(0.005)
+    await asyncio.wait_for(poll(), seconds)
+
+
+async def test_forwarded_conversation_and_the_question_are_one_message_with_one_answer(make_core, clock):
+    core = make_core(turn("Напиши ей, что придёшь к восьми."))
+    reply = await core.on_messages(1, "Виктор", [
+        Incoming("Привет! Придёшь в субботу?", forward=Forward("Маша", MASHA_AT)),
+        Incoming("Не знаю ещё", forward=Forward("Виктор", MASHA_AT + timedelta(minutes=1), own=True)),
+        Incoming("Мы начинаем в восемь", forward=Forward("Маша", MASHA_AT + timedelta(minutes=2))),
+        Incoming("Что ей ответить?"),
+    ])
+    assert reply.text == "Напиши ей, что придёшь к восьми." and len(core.llm.calls) == 1
+    said = [m.text for m in core.storage.recent_messages(1, 10) if m.sender == "user"]
+    assert said == [
+        "[переслано: Маша, Вс 01.11 14:05] Привет! Придёшь в субботу?\n"
+        "[переслано: своё сообщение, Вс 01.11 14:06] Не знаю ещё\n"
+        "[переслано: Маша, Вс 01.11 14:07] Мы начинаем в восемь\n"
+        "Что ей ответить?"
+    ]
+    assert said[0] in core.llm.calls[0][1][-1]["content"]
+    system = core.llm.calls[0][0][0]["text"]
+    assert "[переслано: Маша, Вс 29.11 14:05] marks a message the person forwarded" in system
+
+
+async def test_forwarded_message_from_another_year_shows_the_year(make_core, clock):
+    core = make_core()
+    old = datetime(2025, 6, 1, 9, 30, tzinfo=timezone.utc)
+    await core.on_messages(1, None, [Incoming("Поздравляю!", forward=Forward("Маша", old))])
+    assert "[переслано: Маша, Вс 01.06.2025 12:30] Поздравляю!" in core.llm.calls[0][1][-1]["content"]
+
+
+async def test_messages_sent_together_count_once_against_the_limits(make_core):
+    core = make_core(user_messages_per_minute=2)
+    forwarded = [Incoming(f"сообщение {i}", forward=Forward("Маша", MASHA_AT)) for i in range(5)]
+    assert (await core.on_messages(2, None, [*forwarded, Incoming("что скажешь?")])).text == "ok"
+    assert (await core.on_message(2, None, "и ещё")).text == "ok"
+    assert (await core.on_message(2, None, "и ещё раз")).text == TOO_FAST
+
+
+async def test_forwarded_text_counts_only_toward_the_limit_for_everything_at_once(make_core):
+    core = make_core(max_message_chars=10, max_batch_chars=30, admin_user_ids={1})
+    theirs = Incoming("х" * 20, forward=Forward("Маша", MASHA_AT))  # longer than the person may write
+    assert (await core.on_messages(2, None, [theirs, Incoming("ну что?")])).text == "ok"
+    mine = (await core.on_messages(2, None, [theirs, Incoming("моё длинное сообщение")])).text
+    assert mine == "Слишком длинное сообщение: сократи его до 10 символов."
+    too_much = (await core.on_messages(2, None, [theirs, theirs])).text
+    assert too_much == "Слишком много текста за раз: 40 символов, а я читаю до 30. Пришли часть покороче."
+    assert len(core.llm.calls) == 1
+    assert (await core.on_messages(1, None, [theirs, theirs, Incoming("моё длинное сообщение")])).text == "ok"
+
+
+async def test_files_sent_together_reach_the_model_with_their_own_messages(make_core, clock):
+    core = make_core()
+    await core.on_messages(2, None, [
+        Incoming("смотри, что она прислала", files=[JPG], forward=Forward("Маша", MASHA_AT)),
+        Incoming("и вот план", files=[PDF]),
+    ])
+    content = core.llm.raw[-1][-1]["content"]
+    assert [b["type"] for b in content] == ["image", "document", "text", "text"]  # files, message, context
+    assert content[2]["text"].endswith(
+        "[переслано: Маша, Вс 01.11 14:05] [фото] смотри, что она прислала\n[PDF «план.pdf»] и вот план"
+    )
+    assert len(core.storage.recent_messages(2, 10)) == 2  # one message from the person, one answer
+
+
+def test_who_wrote_a_forwarded_message():
+    assert _forward(MessageOriginUser(MASHA_AT, MASHA), 1) == Forward("Маша Петрова", MASHA_AT)
+    assert _forward(MessageOriginUser(MASHA_AT, ME), 1) == Forward("Виктор", MASHA_AT, own=True)
+    assert _forward(MessageOriginHiddenUser(MASHA_AT, "Маша П."), 1) == Forward("Маша П.", MASHA_AT)
+    channel = Chat(-100, "channel", title="Новости района")
+    assert _forward(MessageOriginChannel(MASHA_AT, channel, 5), 1) == Forward("канал «Новости района»", MASHA_AT)
+    group = Chat(-200, "supergroup", title="Соседи")
+    assert _forward(MessageOriginChat(MASHA_AT, group), 1) == Forward("группа «Соседи»", MASHA_AT)
+    assert _forward(None, 1) is None
+
+
+async def test_forwarded_conversation_gets_one_answer_together_with_the_question_after_it(make_core, clock):
+    core = make_core(turn("Ответь, что придёшь к восьми."))
+    bot, sent = quiet_bot(core, forward_quiet=0.5)
+    conversation = [(MASHA, "Привет! Придёшь в субботу?"), (ME, "Не знаю ещё"), (MASHA, "Мы начинаем в восемь")]
+    for minutes, (who, text) in enumerate(conversation):
+        await bot._incoming(text_update(text, said_by(who, minutes)), None)
+    await asyncio.sleep(0.1)  # a short pause is not enough after forwarded messages alone
+    assert core.llm.calls == []
+    await bot._incoming(text_update("Что ей ответить?"), None)
+    await settled(bot)
+    assert [r.text for r in sent] == ["Ответь, что придёшь к восьми."] and len(core.llm.calls) == 1
+    assert (
+        "[переслано: Маша Петрова, Вс 01.11 14:05] Привет! Придёшь в субботу?\n"
+        "[переслано: своё сообщение, Вс 01.11 14:06] Не знаю ещё\n"
+        "[переслано: Маша Петрова, Вс 01.11 14:07] Мы начинаем в восемь\n"
+        "Что ей ответить?"
+    ) in core.llm.calls[0][1][-1]["content"]
+
+
+async def test_forwarded_messages_alone_get_one_answer_after_a_longer_pause(make_core):
+    core = make_core()
+    bot, sent = quiet_bot(core, forward_quiet=0.3)
+    for minutes in range(3):
+        await bot._incoming(text_update(f"сообщение {minutes}", said_by(MASHA, minutes)), None)
+    await asyncio.sleep(0.05)
+    assert core.llm.calls == []
+    await settled(bot)
+    assert len(core.llm.calls) == 1 and len(sent) == 1
+    assert "сообщение 0" in core.llm.calls[0][1][-1]["content"]
+
+
+async def test_messages_in_a_row_get_one_answer(make_core):
+    core = make_core()
+    bot, sent = quiet_bot(core)
+    for text in ("привет", "слушай", "как быстрее выучить английский?"):
+        await bot._incoming(text_update(text), None)
+    await settled(bot)
+    assert len(core.llm.calls) == 1 and len(sent) == 1
+    assert "привет\nслушай\nкак быстрее выучить английский?" in core.llm.calls[0][1][-1]["content"]
+
+
+async def test_messages_sent_while_the_bot_thinks_get_the_next_answer_together(make_core):
+    core = make_core(turn("Привет!"), turn("Вот как."))
+    core.llm.hold = asyncio.Event()
+    bot, sent = quiet_bot(core)
+    await bot._incoming(text_update("привет"), None)
+    await eventually(lambda: core.llm.calls)  # the model is thinking over «привет»
+    await bot._incoming(text_update("слушай"), None)
+    await bot._incoming(text_update("как быстрее выучить английский?"), None)
+    core.llm.hold.set()
+    await settled(bot)
+    assert [r.text for r in sent] == ["Привет!", "Вот как."]
+    second = core.llm.calls[1][1]
+    assert second[-2]["role"] == "assistant" and "Привет!" in second[-2]["content"]  # it saw its first answer
+    assert "слушай\nкак быстрее выучить английский?" in second[-1]["content"]
+
+
+async def test_messages_that_keep_coming_do_not_hold_the_answer_back(make_core):
+    core = make_core()
+    bot, sent = quiet_bot(core, quiet=10, forward_quiet=10)
+    bot.max_wait = 0.05
+    await bot._incoming(text_update("привет"), None)
+    await asyncio.wait_for(settled(bot), 1)
+    assert len(sent) == 1
+
+
+async def test_reaction_goes_on_their_own_words_not_on_a_forwarded_message(make_core):
+    core = make_core(turn("", reaction="👍"))
+    bot, _ = quiet_bot(core)
+    own = TgMessage("глянь")
+    forwarded = TgMessage("Привет!", forward_origin=said_by(MASHA))
+    await bot._incoming(tg_update(own), None)
+    await bot._incoming(tg_update(forwarded), None)
+    await settled(bot)
+    assert own.reactions == ["👍"] and forwarded.reactions == []
+
+
+async def test_blocked_person_hears_it_once_for_messages_sent_together(make_core):
+    core = make_core()
+    core.storage.ensure_user(2, None, "mentor")
+    core.storage.set_blocked(2, True)
+    bot, _ = quiet_bot(core)
+    messages = [TgMessage(f"сообщение {i}", forward_origin=said_by(MASHA, i)) for i in range(3)]
+    for message in messages:
+        await bot._incoming(tg_update(message, chat=2), None)
+    await settled(bot)
+    assert [m.replies for m in messages] == [[BLOCKED], [], []] and core.llm.calls == []
+
+
+async def test_forwarded_voice_message_is_heard_with_the_rest(make_core, clock):
+    core = make_core()
+    bot, _ = quiet_bot(core)
+    bot.transcriber = FakeTranscriber("я опоздаю минут на десять")
+    await bot._incoming(voice_update(7, chat=1, forward_origin=said_by(MASHA)), None)
+    await bot._incoming(text_update("что ей ответить?"), None)
+    await settled(bot)
+    assert len(core.llm.calls) == 1
+    assert (
+        "[переслано: Маша Петрова, Вс 01.11 14:05] [голосовое, 0:07, расшифровка] я опоздаю минут на десять\n"
+        "что ей ответить?"
+    ) in core.llm.calls[0][1][-1]["content"]
+
+
+async def test_photo_that_does_not_download_does_not_lose_the_rest(make_core):
+    core = make_core()
+    bot, sent = quiet_bot(core)
+
+    class Lost(TgFile):
+        async def get_file(self):
+            raise NetworkError("timed out")
+
+    await bot._incoming(tg_update(TgMessage(photo=[Lost(b"x")])), None)
+    await bot._incoming(text_update("что скажешь?"), None)
+    await settled(bot)
+    assert sent[0] == Reply("", notice="Не получилось скачать фото из Telegram. Попробуй прислать ещё раз.")
+    assert sent[-1].text == "ok" and "что скажешь?" in core.llm.calls[0][1][-1]["content"]
+
+
+async def test_after_a_failure_the_person_is_told_and_later_messages_are_answered(make_core):
+    core = make_core()
+    bot, sent = quiet_bot(core)
+    working = core.on_messages
+
+    async def fails_once(*args, **kwargs):
+        core.on_messages = working
+        raise RuntimeError("API is down")
+
+    core.on_messages = fails_once
+    await bot._incoming(text_update("привет"), None)
+    await settled(bot)
+    await bot._incoming(text_update("ты тут?"), None)
+    await settled(bot)
+    assert [r.text for r in sent] == [SORRY, "ok"]
+
+
+async def test_check_in_waits_while_the_person_is_writing(make_core):
+    core = make_core(turn("Привет!"), turn("Отвечаю на твоё."), turn("Доброе утро!"))
+    await core.start(1, None)
+    morning = next(c for c in core.storage.pending_checkins(1) if c.kind == "morning")
+    core.storage.move_checkin(morning.id, datetime.now(timezone.utc))
+    bot, sent = quiet_bot(core, quiet=0.1)
+    await bot._incoming(text_update("слушай"), None)
+    await bot._tick(None)
+    assert len(core.llm.calls) == 1  # just the greeting: the check-in waits for the person's answer
+    await settled(bot)
+    await bot._tick(None)
+    assert [r.text for r in sent] == ["Отвечаю на твоё.", "Доброе утро!"]
+
+
+def test_every_handler_can_be_called(make_core):
+    core = make_core()
+    bot = TelegramBot(core.settings, core)
+    handlers = [h for group in bot.app.handlers.values() for h in group]
+    assert len(handlers) > 10 and all(callable(h.callback) for h in handlers)  # /tasks was a set
+    assert bot.app.post_stop == bot._finish_reading  # messages already sent get answers before a restart
