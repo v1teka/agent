@@ -7,7 +7,7 @@ import asyncio
 import base64
 import logging
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -82,7 +82,15 @@ Technical rules:
   never correct yourself inside it ("...нет, проще —"): if you change your mind, write only the
   final version.
 - At most one task per message. "Today" and "tomorrow" are relative to Now in the context.
-- A message that starts with "(В ответ на ...)" is the person replying to that earlier message.
+- "(В ответ на: «...»)" before the person's words means they replied to that earlier message.
+- What the person sends in a row, e.g. a thought in several messages or forwarded messages with a
+  question about them, comes to you as one message, so you answer it once and as a whole.
+- A label like [переслано: Маша, Вс 29.11 14:05] marks a message the person forwarded to you from
+  another chat: Маша wrote it there at that time, not the person. [переслано: своё сообщение, ...]
+  is one the person wrote there themselves. Read forwarded messages in a row as one conversation,
+  together with what the person says about it, and answer the person, not the people in it. If
+  they didn't say why they forwarded it, work out from the conversation and what you know about
+  them what they most likely want, e.g. your take on it or how to answer, and give that briefly.
 - A label like [голосовое, 0:42, расшифровка] marks a voice message: you get an automatic
   transcript, which can mishear words, especially names and terms. Read it with that in mind,
   restore what's obvious from the context, and ask only if something important is unclear.
@@ -143,14 +151,15 @@ CACHE = {"type": "ephemeral"}
 
 SUMMARY_SYSTEM = """\
 You keep the long-term memory of a mentor who talks with one person in Telegram. You get your earlier
-notes, if any, and the oldest part of the conversation, which is about to leave your view. Rewrite
-them into one set of notes you'll read before every future message. Keep what you need to go on
-helping this person: who they are, what matters to them, their goals and projects with the concrete
-context they gave you (names, numbers, decisions, dates), what you agreed on and promised, how their
-tasks went, open questions and threads to come back to, and how they like to be talked to. Keep
-everything from the earlier notes that is still true, drop what is resolved or outdated. Dense and
-concrete, no greetings or small talk, plain text without Markdown, in the person's language, at most
-800 words."""
+notes, if any, and the oldest part of the conversation, which is about to leave your view. A message
+labelled [переслано: ...] is one the person forwarded from another chat, written by whoever the label
+names. Rewrite them into one set of notes you'll read before every future message. Keep what you need
+to go on helping this person: who they are, what matters to them, their goals and projects with the
+concrete context they gave you (names, numbers, decisions, dates), what you agreed on and promised,
+how their tasks went, open questions and threads to come back to, and how they like to be talked to.
+Keep everything from the earlier notes that is still true, drop what is resolved or outdated. Dense
+and concrete, no greetings or small talk, plain text without Markdown, in the person's language, at
+most 800 words."""
 
 SUMMARY_INTRO = (
     "(From the app: this conversation began earlier. Your notes about what came before the messages "
@@ -184,6 +193,26 @@ class IncomingFile:
     data: bytes
     media_type: str
     name: str = ""
+
+
+@dataclass(frozen=True)
+class Forward:
+    """Where a message the person forwarded from another chat comes from."""
+
+    sender: str  # who wrote it: a name, or a channel or a group
+    sent_at: datetime  # when they wrote it
+    own: bool = False  # the person forwards something they wrote themselves
+
+
+@dataclass(frozen=True)
+class Incoming:
+    """One message from the person, as the messenger gave it."""
+
+    text: str = ""  # the message, or the caption of its files
+    files: list[IncomingFile] = field(default_factory=list)  # photos and PDFs
+    reply_to: str | None = None  # the text of the message it replies to in the messenger
+    forward: Forward | None = None
+    transcript: bool = False  # `text` is a recognized voice message, already limited by its length
 
 
 # What the model reads: images as images, PDFs as documents.
@@ -268,27 +297,35 @@ class Core:
         self, user_id: int, name: str | None, text: str, username: str | None = None,
         reply_to: str | None = None, files: list[IncomingFile] | None = None, transcript: bool = False,
     ) -> Reply | None:
-        """`reply_to` is the text of the message the person replied to in Telegram, if any.
-        `files` are photos and PDFs that came with the message; `text` is then their caption.
-        `transcript`: the text is a recognized voice message, already limited by its length."""
+        """One message from the person; see `Incoming` and `on_messages`."""
+        message = Incoming(text, files or [], reply_to, transcript=transcript)
+        return await self.on_messages(user_id, name, [message], username)
+
+    async def on_messages(
+        self, user_id: int, name: str | None, messages: list[Incoming], username: str | None = None,
+    ) -> Reply | None:
+        """Messages the person sent together, e.g. a forwarded conversation and their question
+        about it. They are saved as one message and get one answer: the model reads them all
+        first, and the limits count them once."""
         user = self._register(user_id, name, username)
-        limit = self.settings.max_message_chars
-        if len(text) > limit and not transcript and not self.settings.is_admin(user_id):
-            return Reply(f"Слишком длинное сообщение: сократи его до {limit} символов.")
+        if refusal := self._too_long(user_id, messages):
+            return Reply(refusal)
         if refusal := self.refusal(user, incoming=True):
             return Reply(refusal)
         async with self._locks[user_id]:
             why = INITIATED_WHY if self._initiated(self.storage.get_user(user_id)) else REPLY_WHY
-            kept, labels, notes = await self._store_files(user, files or [])
+            tz = self.tz(self.storage.get_user(user_id))
+            kept, lines, notes = [], [], []
+            for message in messages:
+                files, labels, file_notes = await self._store_files(user, message.files)
+                kept += files
+                notes += file_notes
+                lines.append(self._line(message, labels, tz))
             notice = "\n".join(notes)
-            if files and not kept and not text.strip():
-                return Reply("", notice=notice or FILE_FAILED)
-            if labels:
-                text = f"[{', '.join(labels)}] {text}".strip()
-            if reply_to:
-                quoted = reply_to if len(reply_to) <= 300 else reply_to[:300] + "…"
-                text = f"(В ответ на: «{quoted}»)\n{text}"
-            message_id = self.storage.add_message(user_id, "user", text)
+            if not kept and not any(m.text.strip() for m in messages):
+                # Nothing the model could read: only files that didn't make it.
+                return Reply("", notice=notice or FILE_FAILED) if any(m.files for m in messages) else None
+            message_id = self.storage.add_message(user_id, "user", "\n".join(lines))
             expires = utcnow() + timedelta(hours=self.settings.file_hours)
             for kind, media_type, file_id, file_name in kept:
                 self.storage.add_attachment(user_id, message_id, kind, media_type, file_id, file_name, expires)
@@ -298,6 +335,34 @@ class Core:
             if notice:
                 reply = replace(reply, notice=notice) if reply else Reply("", notice=notice)
             return reply
+
+    def _too_long(self, user_id: int, messages: list[Incoming]) -> str | None:
+        """Why these messages are too long for the model, as text for the person; None if they
+        aren't. The person's own message has a limit; a forwarded one or a voice message doesn't,
+        as they can't shorten it, but everything sent at once has one. Admins have none."""
+        s = self.settings
+        if s.is_admin(user_id):
+            return None
+        if any(len(m.text) > s.max_message_chars and not (m.forward or m.transcript) for m in messages):
+            return f"Слишком длинное сообщение: сократи его до {s.max_message_chars} символов."
+        total = sum(len(m.text) for m in messages)
+        if total > s.max_batch_chars:
+            return f"Слишком много текста за раз: {total} символов, а я читаю до {s.max_batch_chars}. Пришли часть покороче."
+        return None
+
+    def _line(self, message: Incoming, labels: list[str], tz: ZoneInfo) -> str:
+        """The message as the model reads it: labels for its files, the message it replies to and
+        where it was forwarded from, if anywhere."""
+        text = message.text
+        if labels:
+            text = f"[{', '.join(labels)}] {text}".strip()
+        if reply_to := message.reply_to:
+            quoted = reply_to if len(reply_to) <= 300 else reply_to[:300] + "…"
+            text = f"(В ответ на: «{quoted}»)\n{text}"
+        if forward := message.forward:
+            who = "своё сообщение" if forward.own else forward.sender
+            text = f"[переслано: {who}, {self._stamp(forward.sent_at, tz, utcnow())}] {text}".strip()
+        return text
 
     async def _store_files(
         self, user: User, files: list[IncomingFile],
@@ -697,9 +762,11 @@ class Core:
         return task_id
 
     @staticmethod
-    def _stamp(moment: datetime, tz: ZoneInfo) -> str:
+    def _stamp(moment: datetime, tz: ZoneInfo, now: datetime | None = None) -> str:
+        """«Пн 02.11 10:00»; with the year when `now` is given and is in another year."""
         local = moment.astimezone(tz)
-        return f"{WEEKDAYS_RU[local.weekday()]} {local:%d.%m %H:%M}"
+        year = f".{local.year}" if now and now.astimezone(tz).year != local.year else ""
+        return f"{WEEKDAYS_RU[local.weekday()]} {local:%d.%m}{year} {local:%H:%M}"
 
     def _engagement(self, user: User, now: datetime) -> str:
         stats = reply_stats(self.storage.messages_since(user.id, now - STATS_WINDOW))
