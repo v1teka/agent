@@ -4,6 +4,7 @@ from .bot import TelegramBot
 from .config import Settings
 from .core import Core
 from .llm import ClaudeLLM
+from .compatible import CompatibleLLM
 from .roles import build_role
 from .storage import Storage
 from . import voice
@@ -17,7 +18,9 @@ def main() -> None:
     core = Core(
         settings=settings,
         storage=Storage(settings.db_path),
-        llm=ClaudeLLM(settings.model, settings.effort, settings.max_output_tokens),
+        llm=CompatibleLLM(settings) if settings.api_type else ClaudeLLM(
+            settings.model, settings.effort, settings.max_output_tokens
+        ),
         role=build_role(settings.role, settings),
     )
     transcriber = None

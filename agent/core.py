@@ -109,6 +109,9 @@ Technical rules:
   plans and agreements. Add lines with notes_add as you learn things; when the notes need
   reorganizing or something in them is outdated, send the whole new text in notes_rewrite. Keep
   them within the size shown. One-line facts about the person go to new_facts instead.
+"""
+
+HOSTED_TOOLS = """\
 - Tools: web_fetch reads a web page when the person sends a link or you need a page a linked page
   points to. code_execution runs Python for calculations, e.g. sums, dates, a budget or a plan with
   numbers; the person doesn't see the code, only what you write in `message`.
@@ -617,7 +620,8 @@ class Core:
     async def _turn(self, user: User, why: str, proactive: bool, can_react: bool = False) -> Reply | None:
         """`can_react`: the turn answers a message the person sent, so a reaction can go on it."""
         # The same for everyone and never changes: cached once for all conversations.
-        system = [{"type": "text", "text": self.role.persona + CORE_RULES, "cache_control": CACHE}]
+        tools = "No web browsing or code execution is available." if self.settings.api_type else HOSTED_TOOLS
+        system = [{"type": "text", "text": self.role.persona + CORE_RULES + tools, "cache_control": CACHE}]
         turn = await self._think(user, system, self._messages(user, why))
         if turn.new_task and (correction := self._repeat_correction(user, turn.new_task.title)):
             log.info("User %s: the model repeated a task they didn't do, asking again", user.id)
@@ -837,7 +841,11 @@ class Core:
             messages.append({"role": "user", "content": [{"type": "text", "text": notes}]})
         for m in history:
             role = "user" if m.sender == "user" else "assistant"
-            blocks = [file_block(a.kind, a.file_id, a.name) for a in files.get(m.id, [])]
+            blocks = [
+                file_block(a.kind, a.file_id, a.name)
+                for a in files.get(m.id, [])
+                if a.file_id.startswith("local:") == bool(self.settings.api_type)
+            ]
             blocks.append({"type": "text", "text": f"[{self._stamp(m.created_at, tz)}] {m.text}"})
             if messages and messages[-1]["role"] == role:
                 messages[-1]["content"].extend(blocks)

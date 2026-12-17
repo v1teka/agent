@@ -6,6 +6,7 @@ import os
 from dataclasses import dataclass, field
 from datetime import time
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 
@@ -36,6 +37,11 @@ class Settings:
     admin_user_ids: set[int] = field(default_factory=set)
     public: bool = True
     allowed_user_ids: set[int] = field(default_factory=set)  # extra users when the bot is private
+    api_type: str = ""
+    endpoint: str = field(default="", repr=False)
+    api_key: str = field(default="", repr=False)
+    structured: bool = True
+    completion_limit: bool = False
     model: str = "claude-opus-5-5"
     effort: str = "medium"
     max_output_tokens: int = 64000  # per answer, thinking included
@@ -78,7 +84,21 @@ class Settings:
         token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
         if not token:
             raise SystemExit("TELEGRAM_BOT_TOKEN is not set. Copy .env.example to .env and fill it in.")
-        if not (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")):
+        api_type = os.getenv("LLM_API_TYPE", "").strip().lower()
+        host = os.getenv("LLM_API_HOST", "").strip()
+        key = os.getenv("LLM_API_KEY", "").strip()
+        model = os.getenv("LLM_MODEL", "").strip()
+        endpoint = ""
+        if api_type or host or key or model:
+            if api_type not in ("anthropic", "openai") or not (host and key and model):
+                raise SystemExit("Set LLM_API_TYPE (openai/anthropic), LLM_API_HOST, LLM_API_KEY and LLM_MODEL")
+            url = urlsplit(host)
+            if url.scheme not in ("http", "https") or not url.hostname or url.username or url.fragment:
+                raise SystemExit("Invalid LLM_API_HOST")
+            suffix = "/chat/completions" if api_type == "openai" else "/messages"
+            path = url.path.rstrip("/") or "/v1"
+            endpoint = url._replace(path=path if path.endswith(suffix) else path + suffix).geturl()
+        elif not (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")):
             raise SystemExit("ANTHROPIC_API_KEY is not set. Copy .env.example to .env and fill it in.")
         env = os.environ.get
         allowed = _parse_ids(env("ALLOWED_USER_IDS", ""))
@@ -89,9 +109,12 @@ class Settings:
             admin_user_ids=admins,
             public=env("ACCESS", "public").strip().lower() != "private",
             allowed_user_ids=allowed,
-            model=env("CLAUDE_MODEL", cls.model),
+            api_type=api_type, endpoint=endpoint, api_key=key,
+            completion_limit=env("LLM_TOKEN_PARAM") == "max_completion_tokens",
+            structured=env("LLM_STRUCTURED_OUTPUT", "true").lower() not in ("false", "0", "off", "no"),
+            model=model or env("CLAUDE_MODEL", cls.model),
             effort=env("CLAUDE_EFFORT", cls.effort),
-            max_output_tokens=int(env("MAX_OUTPUT_TOKENS", str(cls.max_output_tokens))),
+            max_output_tokens=int(env("MAX_OUTPUT_TOKENS", str(4096 if api_type else cls.max_output_tokens))),
             db_path=Path(env("DB_PATH", str(cls.db_path))),
             timezone=ZoneInfo(env("TIMEZONE", "Europe/Moscow")),
             role=env("ROLE", cls.role),

@@ -47,7 +47,16 @@ cd "$APP_DIR"
 if [ ! -f .env ]; then
   say "Настройка. Ключи сохраняются только на этом сервере, в $APP_DIR/.env"
   ask TELEGRAM_BOT_TOKEN "Токен бота от @BotFather" "" secret
-  ask ANTHROPIC_API_KEY "API-ключ Claude (sk-ant-...)" "" secret
+  ask mode_choice "API (legacy/openai/anthropic)" "legacy"
+  ANTHROPIC_API_KEY=""
+  case "$mode_choice" in
+    legacy) ask ANTHROPIC_API_KEY "API-ключ Claude" "" secret ;;
+    openai|anthropic)
+      ask LLM_API_HOST "API URL"
+      ask LLM_API_KEY "API key" "" secret
+      ask LLM_MODEL "Model ID" ;;
+    *) die "Неизвестный формат API" ;;
+  esac
   ask TIMEZONE "Часовой пояс" "Europe/Moscow"
   ask ADMIN_USER_IDS "Твой Telegram id, чтобы быть админом (можно оставить пустым: потом напиши боту /id)" "" optional
   cp .env.example .env
@@ -58,22 +67,40 @@ if [ ! -f .env ]; then
     -e "s|^ADMIN_USER_IDS=.*|ADMIN_USER_IDS=$ADMIN_USER_IDS|" \
     .env
   chmod 600 .env
+  if [ "$mode_choice" != legacy ]; then
+    printf "LLM_API_TYPE='%s'\nLLM_API_HOST='%s'\nLLM_API_KEY='%s'\nLLM_MODEL='%s'\n" \
+      "$mode_choice" "$LLM_API_HOST" "$LLM_API_KEY" "$LLM_MODEL" >> .env
+  fi
 fi
 
-set -a; . ./.env; set +a
+# Read only the fields needed for checks. Never execute endpoint or key text as shell.
+while IFS='=' read -r key value || [ -n "$key" ]; do
+  case "$key" in
+    TELEGRAM_BOT_TOKEN|ANTHROPIC_API_KEY|LLM_API_TYPE|LLM_API_HOST|LLM_API_KEY|LLM_MODEL)
+      value=${value%$'\r'}
+      value=${value#\"}; value=${value%\"}
+      value=${value#\'}; value=${value%\'}
+      printf -v "$key" '%s' "$value" ;;
+  esac
+done < .env
 
-say "Проверяю, что сервер достаёт до Telegram и Claude"
+say "Проверяю, что сервер достаёт до Telegram"
 tg=$(curl -s -o /dev/null -w '%{http_code}' "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getMe" || echo 000)
 [ "$tg" = "200" ] || die "Telegram не принял токен (код $tg). Проверь TELEGRAM_BOT_TOKEN в $APP_DIR/.env и запусти скрипт ещё раз."
-cl=$(curl -s -o /tmp/claude-check.json -w '%{http_code}' https://api.anthropic.com/v1/models \
-  -H "x-api-key: ${ANTHROPIC_API_KEY}" -H "anthropic-version: 2023-06-01" || echo 000)
-case "$cl" in
-  200) ;;
-  401) die "Claude не принял ключ. Проверь ANTHROPIC_API_KEY в $APP_DIR/.env и запусти скрипт ещё раз." ;;
-  403) die "Claude отказал в доступе с этого сервера (код 403). Скорее всего, страна сервера не поддерживается: возьми VPS в другой стране." ;;
-  *)   die "Не удалось достучаться до Claude (код $cl): $(head -c 300 /tmp/claude-check.json 2>/dev/null)" ;;
-esac
-echo "Telegram и Claude отвечают."
+if [ -n "${LLM_API_TYPE:-}${LLM_API_HOST:-}${LLM_API_KEY:-}${LLM_MODEL:-}" ]; then
+  case "${LLM_API_TYPE:-}" in openai|anthropic) ;; *) die "Неверный LLM_API_TYPE" ;; esac
+  [ -n "${LLM_API_HOST:-}" ] && [ -n "${LLM_API_KEY:-}" ] && [ -n "${LLM_MODEL:-}" ] || die "Заполни LLM_API_HOST, LLM_API_KEY и LLM_MODEL"
+else
+  cl=$(curl -s -o /tmp/claude-check.json -w '%{http_code}' https://api.anthropic.com/v1/models \
+    -H "x-api-key: ${ANTHROPIC_API_KEY}" -H "anthropic-version: 2023-06-01" || echo 000)
+  case "$cl" in
+    200) ;;
+    401) die "Claude не принял ключ. Проверь ANTHROPIC_API_KEY в $APP_DIR/.env и запусти скрипт ещё раз." ;;
+    403) die "Claude отказал в доступе с этого сервера (код 403). Скорее всего, страна сервера не поддерживается: возьми VPS в другой стране." ;;
+    *)   die "Не удалось достучаться до Claude (код $cl): $(head -c 300 /tmp/claude-check.json 2>/dev/null)" ;;
+  esac
+  echo "Telegram и Claude отвечают."
+fi
 
 say "Собираю и запускаю бота"
 mkdir -p data
